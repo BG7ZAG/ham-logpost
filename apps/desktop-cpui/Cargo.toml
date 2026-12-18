@@ -1,0 +1,13 @@
+[package]
+name = "desktop-cpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpui.workspace = true
+ham-core.workspace = true
+ham-ingest.workspace = true
+ham-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true

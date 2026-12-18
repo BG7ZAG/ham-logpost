@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ham-core",
+    "crates/ham-ingest",
+    "crates/ham-storage",
+    "crates/ham-plugin-api",
+    "crates/ham-plugin-host",
+    "crates/ham-sync-engine",
+    "tools/udp-replay",
+    "apps/desktop-cpui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/hamlogpost/hamlogpost"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ham-core = { path = "crates/ham-core" }
+ham-ingest = { path = "crates/ham-ingest" }
+ham-storage = { path = "crates/ham-storage" }
+ham-plugin-api = { path = "crates/ham-plugin-api" }
+ham-plugin-host = { path = "crates/ham-plugin-host" }
+ham-sync-engine = { path = "crates/ham-sync-engine" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+sha2 = "0.11"
+rusqlite = { version = "0.44", features = ["bundled"] }
+quick-xml = "0.42"
+async-trait = "0.1"
+argon2 = "0.5"
+aes-gcm = "0.10"
+base64 = "0.22"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+cpui = "0.4"

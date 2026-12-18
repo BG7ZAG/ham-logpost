@@ -1,0 +1,17 @@
+[package]
+name = "ham-sync-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ham-core.workspace = true
+ham-plugin-api.workspace = true
+ham-plugin-host.workspace = true
+ham-storage.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
