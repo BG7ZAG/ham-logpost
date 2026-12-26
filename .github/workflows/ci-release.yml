@@ -21,24 +21,32 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            test_target: x86_64-pc-windows-msvc
+            cross_apple_arch: ""
             bin_src: desktop-cpui.exe
             bin_dst: HamLogPost.exe
             artifact: hamlogpost-windows-x86_64
             ext: zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            test_target: x86_64-unknown-linux-gnu
+            cross_apple_arch: ""
             bin_src: desktop-cpui
             bin_dst: HamLogPost
             artifact: hamlogpost-linux-x86_64
             ext: tar.gz
-          - os: macos-15
+          - os: macos-15-intel
             target: aarch64-apple-darwin
+            test_target: x86_64-apple-darwin
+            cross_apple_arch: arm64
             bin_src: desktop-cpui
             bin_dst: HamLogPost
             artifact: hamlogpost-macos-aarch64
             ext: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            test_target: x86_64-apple-darwin
+            cross_apple_arch: ""
             bin_src: desktop-cpui
             bin_dst: HamLogPost
             artifact: hamlogpost-macos-x86_64
@@ -71,10 +79,22 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Run workspace tests (${{ matrix.target }})
-        run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - name: Run workspace tests (${{ matrix.test_target }})
+        run: cargo test --workspace --locked --target ${{ matrix.test_target }}
 
       - name: Build release binary (${{ matrix.target }})
+        if: matrix.cross_apple_arch == ''
+        run: cargo build --release --locked --target ${{ matrix.target }} -p desktop-cpui
+
+      - name: Build release binary (Apple Silicon cross-compile)
+        if: matrix.cross_apple_arch != ''
+        env:
+          CC_aarch64_apple_darwin: clang
+          CXX_aarch64_apple_darwin: clang++
+          AR_aarch64_apple_darwin: ar
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: clang
+          CMAKE_OSX_ARCHITECTURES: ${{ matrix.cross_apple_arch }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --target ${{ matrix.target }} -p desktop-cpui
 
       - name: Package portable bundle (Windows)

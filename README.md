@@ -151,6 +151,7 @@ cargo run -p udp-replay -- --wsjtx-heartbeat
 - 构建产物：`docs-site/docs/.vitepress/dist`
 - 自动部署工作流：[`.github/workflows/docs.yml`](.github/workflows/docs.yml)，仅在合并或推送到 `main` 且修改 `docs-site/` 时自动构建并发布，也可在 Actions 页手动触发。
 - 首次启用：在仓库 **Settings → Pages → Build and deployment** 将 **Source** 设为 **GitHub Actions**（若工作流已自动启用则无需重复设置）。
+- 分支保护：仓库默认分支为 `develop`，而文档工作流仅在 `main` 上部署；需在 **Settings → Environments → `github-pages` → Deployment branches and tags** 中放行 `main`（或把默认分支改为 `main`），否则部署会被拒绝并提示 `Branch "main" is not allowed to deploy to github-pages due to environment protection rules`。
 
 本地预览需要 Node.js 20+：
 
@@ -201,7 +202,7 @@ hamlogpost/
 - 自动化测试覆盖入库、两级去重、旧库迁移、Outbox 状态机、ADIF 导入导出、加密配置、WebDAV 客户端、插件回执及 N1MM / JTDX / WSJT-X 官方样例的本机 UDP 回环场景。
 - N1MM、JTDX、WSJT-X 的协议测试基于官方文档样例与本机回环；真实软件版本和真实日志网站的完整联调仍在持续进行。
 - 当前内置站点插件均只支持写入 / 更新，不声明远端删除能力。
-- macOS Apple Silicon 构建依赖 GitHub Actions 的 macOS ARM64 Runner；如遇 Runner 资源不足导致排队失败，重跑对应任务即可。
+- macOS Apple Silicon 版本在 `macos-15-intel` Runner 上交叉编译生成，不依赖 GitHub Actions 的 ARM64 Runner；测试在宿主 x86_64 环境运行，发布产物为目标架构 `aarch64-apple-darwin`。
 - Beta 阶段可能仍存在日志软件版本差异、网络环境或站点接口变化导致的兼容性问题，欢迎按 [Beta 测试须知](https://bg7zag.github.io/ham-logpost/guide/beta-testing.html) 反馈复现信息。
 
 ---
