@@ -89,7 +89,7 @@ HamLogPost 采用 **Rust Workspace 多 Crate 分层**：业务内核与桌面 UI
 
 ## 构建与发布
 
-- GitHub Actions 矩阵构建 Windows x64、Linux x64、macOS Intel 与 Apple Silicon 便携包。
+- GitHub Actions 工作流仅在推送 `v*` 标签时触发，矩阵构建 Windows x64、Linux x64、macOS Intel 与 Apple Silicon 便携包并发布 GitHub Release。
 - 每个平台在打包前运行 `cargo test --workspace --locked`，发布页生成 `SHA256SUMS.txt`。
 - 中文文档站通过 `.github/workflows/docs.yml` 构建并部署到 GitHub Pages。
 

@@ -1,13 +1,9 @@
 name: CI & Multi-Platform Release
 
 on:
-  pull_request:
   push:
-    branches:
-      - "**"
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
