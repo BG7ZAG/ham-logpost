@@ -2,7 +2,7 @@ pub mod listener;
 pub mod n1mm;
 pub mod wsjtx;
 
-use ham_core::{QsoRecord, SyncEventType, normalize_band, normalize_mode};
+use ham_core::{QsoRecord, SyncEventType, digital_submode, normalize_band, normalize_mode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -131,6 +131,10 @@ pub fn decode_packet(raw: &[u8], mode: DecoderMode) -> Result<IngestPacket, Inge
                 || trimmed.starts_with("<RadioInfo")
                 || trimmed.starts_with("<Spot")
                 || trimmed.starts_with("<Lookup")
+                || trimmed.starts_with("<lookupinfo")
+                || trimmed.starts_with("<AppInfo")
+                || trimmed.starts_with("<appinfo")
+                || trimmed.starts_with("<dynamicresults")
             {
                 parse_n1mm_xml(text)
             } else {
@@ -300,6 +304,11 @@ fn build_adif_record(
         .remove("MODE")
         .map(|m| normalize_mode(&m))
         .ok_or_else(|| IngestError::DecodeFailed("missing MODE in ADIF".into()))?;
+    let submode = fields.remove("SUBMODE");
+    let (mode, submode) = match digital_submode(&mode, submode.as_deref()) {
+        Some(alias) => ("MFSK".into(), Some(alias.into())),
+        None => (mode, submode),
+    };
 
     let tx_pwr = fields.remove("TX_PWR").and_then(|v| v.parse::<f64>().ok());
 
@@ -316,7 +325,7 @@ fn build_adif_record(
         band,
         freq_mhz,
         mode,
-        submode: fields.remove("SUBMODE"),
+        submode,
         rst_sent: fields.remove("RST_SENT"),
         rst_rcvd: fields.remove("RST_RCVD"),
         tx_pwr,

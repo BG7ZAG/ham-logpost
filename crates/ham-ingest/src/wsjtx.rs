@@ -1,5 +1,5 @@
 use crate::{IngestError, IngestPacket, parse_adif_record};
-use ham_core::{QsoRecord, SyncEventType, normalize_mode};
+use ham_core::{QsoRecord, SyncEventType, digital_submode, normalize_mode};
 use std::collections::BTreeMap;
 
 pub const WSJTX_MAGIC: u32 = 0xadbccbda;
@@ -58,6 +58,12 @@ pub fn parse_wsjtx_udp(bytes: &[u8]) -> Result<IngestPacket, IngestError> {
             let freq_mhz = (tx_freq_hz as f64) / 1_000_000.0;
             let band = freq_mhz_to_band(freq_mhz);
 
+            let submode = digital_submode(&mode, None);
+            let mode = if submode.is_some() {
+                "MFSK".into()
+            } else {
+                normalize_mode(&mode)
+            };
             let record = QsoRecord {
                 source_uid: None,
                 station_callsign: my_call,
@@ -70,8 +76,8 @@ pub fn parse_wsjtx_udp(bytes: &[u8]) -> Result<IngestPacket, IngestError> {
                 time_off_utc: Some(time_off),
                 band,
                 freq_mhz: Some(freq_mhz),
-                mode: normalize_mode(&mode),
-                submode: None,
+                mode,
+                submode: submode.map(str::to_owned),
                 rst_sent,
                 rst_rcvd,
                 tx_pwr: tx_power,

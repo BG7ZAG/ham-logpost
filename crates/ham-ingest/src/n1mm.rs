@@ -83,10 +83,12 @@ pub fn parse_n1mm_xml(input: &str) -> Result<IngestPacket, IngestError> {
                 record: Box::new(record),
             })
         }
-        "radioinfo" | "spot" | "lookup" | "dynamicresults" => Ok(IngestPacket::Telemetry {
-            source_app: "n1mm".into(),
-            kind: root,
-        }),
+        "radioinfo" | "spot" | "lookup" | "lookupinfo" | "appinfo" | "dynamicresults" => {
+            Ok(IngestPacket::Telemetry {
+                source_app: "n1mm".into(),
+                kind: root,
+            })
+        }
         _ => Err(IngestError::DecodeFailed(format!(
             "unsupported N1MM XML root `<{root}>`"
         ))),
@@ -115,8 +117,12 @@ fn build_qso_from_n1mm(
 
     let band = fields
         .remove("band")
-        .map(|b| normalize_band(&b))
-        .unwrap_or_else(|| "UNKNOWN".to_string());
+        .map(|value| n1mm_band(&value))
+        .unwrap_or_else(|| {
+            freq_mhz
+                .map(crate::wsjtx::freq_mhz_to_band)
+                .unwrap_or_else(|| "UNKNOWN".into())
+        });
 
     let mode = fields
         .remove("mode")
@@ -153,24 +159,57 @@ fn build_qso_from_n1mm(
     })
 }
 
+fn n1mm_band(value: &str) -> String {
+    // N1MM sends the band's MHz label, with either locale decimal separator.
+    let label = value.trim().replace(',', ".");
+    let band = match label.parse::<f64>().ok() {
+        Some(1.8) => "160M",
+        Some(3.5) => "80M",
+        Some(5.0) => "60M",
+        Some(7.0) => "40M",
+        Some(10.1) => "30M",
+        Some(14.0) => "20M",
+        Some(18.0 | 18.068) => "17M",
+        Some(21.0) => "15M",
+        Some(24.0 | 24.89) => "12M",
+        Some(28.0) => "10M",
+        Some(50.0) => "6M",
+        Some(70.0) => "4M",
+        Some(144.0) => "2M",
+        Some(222.0) => "1.25M",
+        Some(420.0 | 430.0 | 432.0) => "70CM",
+        _ => return normalize_band(value),
+    };
+    band.into()
+}
+
 /// 解析 "YYYY-MM-DD HH:MM:SS" -> ("YYYYMMDD", "HHMMSS")
 fn parse_n1mm_timestamp(ts: &str) -> Result<(String, String), IngestError> {
-    let mut parts = ts.split_whitespace();
-    let date = parts
-        .next()
-        .ok_or_else(|| IngestError::DecodeFailed(format!("invalid timestamp `{ts}`")))?
-        .replace('-', "");
-    let time = parts
-        .next()
-        .ok_or_else(|| IngestError::DecodeFailed(format!("invalid timestamp `{ts}`")))?
-        .replace(':', "");
-
-    if date.len() != 8 || time.len() != 6 {
-        return Err(IngestError::DecodeFailed(format!(
-            "unexpected timestamp format `{ts}`"
-        )));
+    let invalid = || IngestError::DecodeFailed(format!("unexpected timestamp format `{ts}`"));
+    let (day, clock) = ts
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(invalid)?;
+    let date = day.replace('-', "");
+    let mut parts = clock.trim().split(':').map(str::trim);
+    let hour = parts.next().ok_or_else(invalid)?;
+    let minute = parts.next().ok_or_else(invalid)?;
+    let second = parts.next().ok_or_else(invalid)?;
+    let valid_part = |text: &str, max: u8| {
+        text.len() == 2
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && text.parse::<u8>().is_ok_and(|number| number <= max)
+    };
+    if date.len() != 8
+        || !date.bytes().all(|b| b.is_ascii_digit())
+        || parts.next().is_some()
+        || !valid_part(hour, 23)
+        || !valid_part(minute, 59)
+        || !valid_part(second, 59)
+    {
+        return Err(invalid());
     }
-    Ok((date, time))
+    Ok((date, format!("{hour}{minute}{second}")))
 }
 
 #[cfg(test)]

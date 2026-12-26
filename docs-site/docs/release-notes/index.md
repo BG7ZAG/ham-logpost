@@ -1,0 +1,25 @@
+---
+title: 发布说明
+description: HamLogPost（日志驿站）各版本发布说明与更新记录。
+---
+
+# 发布说明
+
+HamLogPost（日志驿站）采用语义化版本号；Beta 版本号包含预发布标识（如 `-beta.1`）。GitHub Releases 与发布页同步提供各平台便携包、`SHA256SUMS.txt` 与中文版本说明。
+
+## 当前版本
+
+### [v0.1.0-beta.1](/release-notes/v0.1.0-beta.1)
+
+**发布日期**：2026-12-26 · **状态**：公开 Beta
+
+首个公开测试版本，包含本机 UDP 多源日志接入、SQLite 本地存储与去重、内置 5 个站点插件、Outbox 可靠推送、ADIF 导入导出、加密配置包、WebDAV 备份、Wasm 插件沙箱与三平台桌面端。
+
+- [查看完整发布说明](/release-notes/v0.1.0-beta.1)
+- [下载便携包](https://github.com/BG7ZAG/ham-logpost/releases)
+
+## 版本支持说明
+
+- Beta 版本面向尝鲜和反馈测试，不建议作为唯一的通联日志存储工具。
+- 升级前建议导出 ADIF 和加密配置包（`.hlpconfig`），并保留同目录的 `hamlogpost.db`。
+- 详细兼容范围、验证情况与反馈方式见 [Beta 测试须知](/guide/beta-testing)。

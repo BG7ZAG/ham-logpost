@@ -1700,12 +1700,20 @@ fn find_qso_id(
             .optional()?);
     }
 
-    let mut stmt = tx.prepare_cached("SELECT id, time_on_utc FROM qsos WHERE dedup_key = ?1")?;
-    let mut rows = stmt.query([minute_key])?;
+    let mut stmt = tx.prepare_cached(
+        "SELECT id, time_on_utc, mode, submode FROM qsos WHERE dedup_key IN (?1, ?2)",
+    )?;
+    let legacy_key = record.legacy_digital_dedup_key();
+    let mode_key = ham_core::contact_mode_key(&record.mode, record.submode.as_deref());
+    let mut rows = stmt.query(params![minute_key, legacy_key])?;
     let mut matched = None;
     while let Some(row) = rows.next()? {
         let time: String = row.get(1)?;
-        if same_qso_second(&time, &record.time_on_utc) {
+        let mode: String = row.get(2)?;
+        let submode: Option<String> = row.get(3)?;
+        if same_qso_second(&time, &record.time_on_utc)
+            && ham_core::contact_mode_key(&mode, submode.as_deref()) == mode_key
+        {
             if matched.is_some() {
                 return Err(StorageError::AmbiguousQso);
             }
@@ -1850,7 +1858,8 @@ fn compare_import_row(
     // 核心身份字段若与同指纹已有记录不同，视为冲突而不覆盖旧日志
     if old.qso_date_utc != record.qso_date_utc
         || old.band != record.band
-        || old.mode != record.mode
+        || ham_core::contact_mode_key(&old.mode, old.submode.as_deref())
+            != ham_core::contact_mode_key(&record.mode, record.submode.as_deref())
         || !old.callsign.eq_ignore_ascii_case(&record.callsign)
         || !same_qso_second(&old.time_on_utc, &record.time_on_utc)
     {
@@ -2041,6 +2050,35 @@ mod tests {
             source_app: "jtdx".into(),
             raw_payload: None,
         }
+    }
+
+    #[test]
+    fn legacy_mfsk_key_matches_only_the_equivalent_digital_submode() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut record = sample_qso("JA1ABC", "20M");
+        record.source_uid = None;
+        record.mode = "MFSK".into();
+        record.submode = Some("FT4".into());
+        let id = storage.upsert_qso(&record, 1).unwrap();
+        storage
+            .conn
+            .execute(
+                "UPDATE qsos SET dedup_key = ?1 WHERE id = ?2",
+                params![record.legacy_digital_dedup_key().unwrap(), id],
+            )
+            .unwrap();
+        let mut plain = record.clone();
+        plain.submode = None;
+        let plain_id = storage.upsert_qso(&plain, 2).unwrap();
+        assert_ne!(id, plain_id);
+        let native = QsoRecord {
+            mode: "FT4".into(),
+            submode: None,
+            ..record
+        };
+        assert_eq!(storage.upsert_qso(&native, 3).unwrap(), id);
+        assert_eq!(storage.upsert_qso(&plain, 4).unwrap(), plain_id);
+        assert_eq!(storage.count_active_qsos().unwrap(), 2);
     }
 
     #[test]

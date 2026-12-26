@@ -56,6 +56,16 @@ impl QsoRecord {
     }
     /// 生成规范化业务指纹: station|call|band|mode|utc_bucket(分钟级)
     pub fn dedup_key(&self) -> String {
+        self.dedup_key_with_mode(&contact_mode_key(&self.mode, self.submode.as_deref()))
+    }
+
+    /// Key used by older databases for ADIF parent-mode records.
+    pub fn legacy_digital_dedup_key(&self) -> Option<String> {
+        digital_submode(&self.mode, self.submode.as_deref())
+            .map(|_| self.dedup_key_with_mode("MFSK"))
+    }
+
+    fn dedup_key_with_mode(&self, mode: &str) -> String {
         let station = self
             .station_callsign
             .as_deref()
@@ -64,7 +74,6 @@ impl QsoRecord {
             .to_ascii_uppercase();
         let call = self.callsign.trim().to_ascii_uppercase();
         let band = normalize_band(&self.band);
-        let mode = normalize_mode(&self.mode);
         let hhmm = self.time_on_utc.get(..4).unwrap_or(&self.time_on_utc);
         format!("{station}|{call}|{band}|{mode}|{}{hhmm}", self.qso_date_utc)
     }
@@ -87,6 +96,24 @@ pub fn normalize_mode(raw: &str) -> String {
         "USB" | "LSB" => "SSB".to_string(),
         _ => upper,
     }
+}
+
+/// Digital modes that WSJT-X may send as a bare mode or as an ADIF MFSK submode.
+pub fn digital_submode(mode: &str, submode: Option<&str>) -> Option<&'static str> {
+    let name = if mode.trim().eq_ignore_ascii_case("MFSK") {
+        submode?.trim()
+    } else {
+        mode.trim()
+    };
+    ["FT4", "FST4", "Q65"]
+        .into_iter()
+        .find(|alias| name.eq_ignore_ascii_case(alias))
+}
+
+pub fn contact_mode_key(mode: &str, submode: Option<&str>) -> String {
+    digital_submode(mode, submode)
+        .map(str::to_owned)
+        .unwrap_or_else(|| normalize_mode(mode))
 }
 
 /// 计算报文级短窗口去重哈希: sha256(listener_id + raw_bytes)
