@@ -149,7 +149,7 @@ cargo run -p udp-replay -- --wsjtx-heartbeat
 
 - 访问地址：<https://bg7zag.github.io/ham-logpost/>
 - 构建产物：`docs-site/docs/.vitepress/dist`
-- 自动部署工作流：[`.github/workflows/docs.yml`](.github/workflows/docs.yml)，在推送到 `develop` / `main` 修改文档时自动构建并发布，也可在 Actions 页手动触发。
+- 自动部署工作流：[`.github/workflows/docs.yml`](.github/workflows/docs.yml)，仅在合并或推送到 `main` 且修改 `docs-site/` 时自动构建并发布，也可在 Actions 页手动触发。
 - 首次启用：在仓库 **Settings → Pages → Build and deployment** 将 **Source** 设为 **GitHub Actions**（若工作流已自动启用则无需重复设置）。
 
 本地预览需要 Node.js 20+：
