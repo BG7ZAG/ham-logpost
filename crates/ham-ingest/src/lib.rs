@@ -2,7 +2,7 @@ pub mod listener;
 pub mod n1mm;
 pub mod wsjtx;
 
-use ham_core::{QsoRecord, SyncEventType};
+use ham_core::{QsoRecord, SyncEventType, normalize_band, normalize_mode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -96,7 +96,7 @@ pub enum IngestPacket {
     },
     Qso {
         event_type: SyncEventType,
-        record: QsoRecord,
+        record: Box<QsoRecord>,
     },
 }
 
@@ -115,12 +115,11 @@ pub fn decode_packet(raw: &[u8], mode: DecoderMode) -> Result<IngestPacket, Inge
             let record = parse_adif_record(text, "adif_udp")?;
             Ok(IngestPacket::Qso {
                 event_type: SyncEventType::Upsert,
-                record,
+                record: Box::new(record),
             })
         }
         DecoderMode::Auto => {
-            if raw.len() >= 4
-                && u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) == WSJTX_MAGIC
+            if raw.len() >= 4 && u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) == WSJTX_MAGIC
             {
                 return parse_wsjtx_udp(raw);
             }
@@ -138,80 +137,174 @@ pub fn decode_packet(raw: &[u8], mode: DecoderMode) -> Result<IngestPacket, Inge
                 let record = parse_adif_record(text, "adif_udp")?;
                 Ok(IngestPacket::Qso {
                     event_type: SyncEventType::Upsert,
-                    record,
+                    record: Box::new(record),
                 })
             }
         }
     }
 }
 
-/// 最小 ADIF UDP 记录解析器（支持 <TAG:LEN>VALUE ... <EOR>）
-pub fn parse_adif_record(input: &str, source_app: &str) -> Result<QsoRecord, IngestError> {
+#[derive(Debug, Clone, Default)]
+pub struct AdifFileParseResult {
+    pub records: Vec<QsoRecord>,
+    pub skipped: usize,
+    pub first_error: Option<String>,
+}
+
+/// 解析包含多条记录的标准 ADIF (.adi / .adif) 历史日志文件
+/// - 自动跳过 `<EOH>` 之前的文件头
+/// - 按 `<EOR>` 切分多条通联，单条格式错误不会中断整份文件导入
+pub fn parse_adif_file(input: &str, source_app: &str) -> AdifFileParseResult {
+    let mut result = AdifFileParseResult::default();
     let mut fields = BTreeMap::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
+    let mut remaining = input;
+    let mut record_start = input;
 
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let Some(end_tag) = input[i..].find('>') else {
-            break;
+    loop {
+        let record = match next_adif_item(&mut remaining) {
+            Ok(Some(AdifItem::Field(name, value))) => {
+                fields.insert(name, value.to_owned());
+                continue;
+            }
+            Ok(Some(AdifItem::EndHeader)) => {
+                fields.clear();
+                record_start = remaining;
+                continue;
+            }
+            Ok(Some(AdifItem::EndRecord)) if fields.is_empty() => {
+                record_start = remaining;
+                continue;
+            }
+            Ok(Some(AdifItem::EndRecord)) => {
+                let raw_record = &record_start[..record_start.len() - remaining.len()];
+                build_adif_record(std::mem::take(&mut fields), raw_record.trim(), source_app)
+            }
+            Ok(None) if fields.is_empty() => break,
+            Ok(None) => {
+                remaining = "";
+                Err(IngestError::DecodeFailed("missing <EOR> in ADIF".into()))
+            }
+            Err(err) => {
+                // A malformed length prevents scanning the rest of this record.
+                remaining = remaining
+                    .as_bytes()
+                    .windows(5)
+                    .position(|marker| marker.eq_ignore_ascii_case(b"<EOR>"))
+                    .map_or("", |end| &remaining[end + 5..]);
+                Err(err)
+            }
         };
-        let tag_content = &input[i + 1..i + end_tag];
-        i += end_tag + 1;
+        fields.clear();
+        record_start = remaining;
+        match record {
+            Ok(record) => result.records.push(record),
+            Err(err) => {
+                result.skipped += 1;
+                result.first_error.get_or_insert_with(|| err.to_string());
+            }
+        }
+    }
 
-        let tag_upper = tag_content.trim().to_ascii_uppercase();
-        if tag_upper == "EOR" {
-            break;
-        }
-        if tag_upper == "EOH" {
-            fields.clear();
-            continue;
-        }
+    result
+}
 
-        let mut parts = tag_upper.split(':');
-        let Some(name) = parts.next() else {
+enum AdifItem<'a> {
+    Field(String, &'a str),
+    EndHeader,
+    EndRecord,
+}
+
+fn next_adif_item<'a>(input: &mut &'a str) -> Result<Option<AdifItem<'a>>, IngestError> {
+    while let Some((_, tag_start)) = input.split_once('<') {
+        let Some((tag, value_start)) = tag_start.split_once('>') else {
+            *input = tag_start;
+            return Err(IngestError::DecodeFailed("unterminated ADIF tag".into()));
+        };
+        *input = value_start;
+        let tag = tag.trim();
+        if tag.eq_ignore_ascii_case("EOH") {
+            return Ok(Some(AdifItem::EndHeader));
+        }
+        if tag.eq_ignore_ascii_case("EOR") {
+            return Ok(Some(AdifItem::EndRecord));
+        }
+        let mut parts = tag.split(':');
+        let name = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let Some(length) = parts.next() else {
             continue;
         };
-        let Some(len_str) = parts.next() else {
-            continue;
-        };
-        let Ok(len) = len_str.parse::<usize>() else {
-            continue;
-        };
-        if i + len > input.len() {
+        let mut length = length.parse::<usize>().map_err(|_| {
+            IngestError::DecodeFailed(format!("invalid ADIF field length for `{name}`"))
+        })?;
+        if length > value_start.len() {
             return Err(IngestError::DecodeFailed(format!(
                 "truncated ADIF field `{name}`"
             )));
         }
-        let value = input[i..i + len].trim().to_string();
-        i += len;
-        fields.insert(name.to_string(), value);
+        // Keep accepting legacy UTF-8 fields whose length ends inside a character.
+        while !value_start.is_char_boundary(length) {
+            length += 1;
+        }
+        let (value, rest) = value_start.split_at(length);
+        *input = rest;
+        return Ok(Some(AdifItem::Field(name, value.trim())));
     }
+    Ok(None)
+}
 
+/// 最小 ADIF 记录解析器（支持 <TAG:LEN[:TYPE]>VALUE ... <EOR>）
+pub fn parse_adif_record(input: &str, source_app: &str) -> Result<QsoRecord, IngestError> {
+    let mut fields = BTreeMap::new();
+    let mut remaining = input;
+    while let Some(item) = next_adif_item(&mut remaining)? {
+        match item {
+            AdifItem::Field(name, value) => {
+                fields.insert(name, value.to_owned());
+            }
+            AdifItem::EndHeader => fields.clear(),
+            AdifItem::EndRecord => break,
+        }
+    }
+    build_adif_record(fields, input, source_app)
+}
+
+fn build_adif_record(
+    mut fields: BTreeMap<String, String>,
+    input: &str,
+    source_app: &str,
+) -> Result<QsoRecord, IngestError> {
     let callsign = fields
         .remove("CALL")
+        .map(|s| s.to_ascii_uppercase())
         .ok_or_else(|| IngestError::DecodeFailed("missing CALL in ADIF".into()))?;
     let qso_date_utc = fields
         .remove("QSO_DATE")
         .ok_or_else(|| IngestError::DecodeFailed("missing QSO_DATE in ADIF".into()))?;
-    let time_on_utc = fields
+    let raw_time = fields
         .remove("TIME_ON")
         .ok_or_else(|| IngestError::DecodeFailed("missing TIME_ON in ADIF".into()))?;
-    let band = fields
-        .remove("BAND")
-        .ok_or_else(|| IngestError::DecodeFailed("missing BAND in ADIF".into()))?;
-    let mode = fields
-        .remove("MODE")
-        .ok_or_else(|| IngestError::DecodeFailed("missing MODE in ADIF".into()))?;
+    let time_on_utc = if raw_time.len() == 4 {
+        format!("{raw_time}00")
+    } else {
+        raw_time
+    };
 
     let freq_mhz = fields.remove("FREQ").and_then(|v| v.parse::<f64>().ok());
+    let band = match fields.remove("BAND") {
+        Some(b) if !b.trim().is_empty() => normalize_band(&b),
+        _ => freq_mhz
+            .map(wsjtx::freq_mhz_to_band)
+            .ok_or_else(|| IngestError::DecodeFailed("missing BAND and FREQ in ADIF".into()))?,
+    };
+    let mode = fields
+        .remove("MODE")
+        .map(|m| normalize_mode(&m))
+        .ok_or_else(|| IngestError::DecodeFailed("missing MODE in ADIF".into()))?;
+
     let tx_pwr = fields.remove("TX_PWR").and_then(|v| v.parse::<f64>().ok());
 
     Ok(QsoRecord {
-        source_uid: fields.remove("APP_N1MM_ID"),
+        source_uid: fields.remove("APP_N1MM_ID").filter(|id| !id.is_empty()),
         station_callsign: fields.remove("STATION_CALLSIGN"),
         operator: fields.remove("OPERATOR"),
         my_gridsquare: fields.remove("MY_GRIDSQUARE"),
@@ -254,6 +347,59 @@ mod tests {
         assert_eq!(qso.station_callsign.as_deref(), Some("BG7ZA"));
     }
 
+    #[test]
+    fn parses_multi_record_adif_file_with_header_and_freq_fallback() {
+        let file = r#"ADIF Export from WSJT-X
+<ADIF_VER:5>3.1.4<EOH>
+<call:6>ja1abc<qso_date:8>20261218<time_on:4>0815<freq:6>14.074<mode:3>FT8<eor>
+<call:6>BH1XYZ<qso_date:8>20261219<time_on:6>123045<band:3>40m<mode:3>usb<sat_name:4>AO-7<eor>
+<qso_date:8>20261219<eor>
+"#;
+        let parsed = parse_adif_file(file, "adif_import");
+        assert_eq!(parsed.records.len(), 2);
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(parsed.records[0].callsign, "JA1ABC");
+        assert_eq!(parsed.records[0].time_on_utc, "081500");
+        assert_eq!(parsed.records[0].band, "20M");
+        assert_eq!(parsed.records[1].mode, "SSB");
+        assert_eq!(
+            parsed.records[1]
+                .extra_adif
+                .get("SAT_NAME")
+                .map(String::as_str),
+            Some("AO-7")
+        );
+    }
+
+    #[test]
+    fn parses_adif_markers_inside_field_values() {
+        let file = concat!(
+            "<ADIF_VER:5>3.1.4<EOH>",
+            "<CALL:6>JA1ABC<QSO_DATE:8>20261218<TIME_ON:6>081530<BAND:3>20M<MODE:3>FT8",
+            "<COMMENT:13>A<EOR><EOH> B<EOR>",
+            "<CALL:6>BH1XYZ<QSO_DATE:8>20261219<TIME_ON:6>123045<BAND:3>40M<MODE:3>FT8<EOR>",
+        );
+        let result = parse_adif_file(file, "adif_import");
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.records.len(), 2);
+        assert_eq!(result.records[0].comment.as_deref(), Some("A<EOR><EOH> B"));
+        assert_eq!(result.records[1].callsign, "BH1XYZ");
+    }
+
+    #[test]
+    fn rejects_oversized_adif_field_and_continues_file_import() {
+        let malformed = format!("<COMMENT:{}>bad<EOR>", usize::MAX);
+        assert!(parse_adif_record(&malformed, "adif_udp").is_err());
+
+        let input = format!(
+            "{malformed}<CALL:6>JA1ABC<QSO_DATE:8>20261218<TIME_ON:6>081530<BAND:3>20M<MODE:3>FT8<EOR>"
+        );
+        let result = parse_adif_file(&input, "adif_import");
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.records.len(), 1);
+        assert_eq!(result.records[0].callsign, "JA1ABC");
+    }
+
     #[tokio::test]
     async fn active_listener_receives_udp_and_updates_green_status() {
         // 先找一个本机空闲端口
@@ -275,18 +421,27 @@ mod tests {
         .await
         .expect("listener should bind");
 
-        assert_eq!(status_rx.borrow().activity, ReceiveActivityState::WaitingForData);
+        assert_eq!(
+            status_rx.borrow().activity,
+            ReceiveActivityState::WaitingForData
+        );
 
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let xml = b"<RadioInfo><StationName>MAIN</StationName></RadioInfo>";
-        sender.send_to(xml, format!("127.0.0.1:{port}")).await.unwrap();
+        sender
+            .send_to(xml, format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
 
         let evt = rx.recv().await.expect("should receive telemetry event");
         assert!(matches!(evt.packet, IngestPacket::Telemetry { .. }));
 
         status_rx.changed().await.ok();
         let snap = status_rx.borrow().clone();
-        assert!(matches!(snap.activity, ReceiveActivityState::Receiving { .. }));
+        assert!(matches!(
+            snap.activity,
+            ReceiveActivityState::Receiving { .. }
+        ));
         assert_eq!(snap.telemetry_packets, 1);
 
         listener.stop().await;

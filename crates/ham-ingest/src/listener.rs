@@ -54,12 +54,12 @@ impl ActiveListener {
             return Err(IngestError::InvalidPort(0));
         }
         let addr = format!("{}:{}", config.bind_ip, config.port);
-        let socket = UdpSocket::bind(&addr).await.map_err(|source| {
-            IngestError::BindFailed {
+        let socket = UdpSocket::bind(&addr)
+            .await
+            .map_err(|source| IngestError::BindFailed {
                 addr: addr.clone(),
                 source,
-            }
-        })?;
+            })?;
 
         let initial = ListenerStatusSnapshot {
             listener_id: config.id.clone(),

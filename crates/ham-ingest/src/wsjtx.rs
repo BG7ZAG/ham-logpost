@@ -37,7 +37,9 @@ pub fn parse_wsjtx_udp(bytes: &[u8]) -> Result<IngestPacket, IngestError> {
         5 => {
             // QSO Logged (type 5)
             let (date_off, time_off) = cur.read_qdatetime()?;
-            let dx_call = cur.read_utf8()?.unwrap_or_default();
+            let dx_call = cur.read_utf8()?.ok_or_else(|| {
+                IngestError::DecodeFailed("missing callsign in WSJT-X type 5".into())
+            })?;
             let dx_grid = cur.read_utf8()?;
             let tx_freq_hz = cur.read_u64()?;
             let mode = cur.read_utf8()?.unwrap_or_else(|| "FT8".into());
@@ -84,7 +86,7 @@ pub fn parse_wsjtx_udp(bytes: &[u8]) -> Result<IngestPacket, IngestError> {
             };
             Ok(IngestPacket::Qso {
                 event_type: SyncEventType::Upsert,
-                record,
+                record: Box::new(record),
             })
         }
         12 => {
@@ -95,7 +97,7 @@ pub fn parse_wsjtx_udp(bytes: &[u8]) -> Result<IngestPacket, IngestError> {
             let record = parse_adif_record(&adif, "jtdx")?;
             Ok(IngestPacket::Qso {
                 event_type: SyncEventType::Upsert,
-                record,
+                record: Box::new(record),
             })
         }
         _ => Ok(IngestPacket::Telemetry {
@@ -105,7 +107,7 @@ pub fn parse_wsjtx_udp(bytes: &[u8]) -> Result<IngestPacket, IngestError> {
     }
 }
 
-fn freq_mhz_to_band(freq: f64) -> String {
+pub(crate) fn freq_mhz_to_band(freq: f64) -> String {
     match freq {
         f if (1.8..=2.0).contains(&f) => "160M",
         f if (3.5..=4.0).contains(&f) => "80M",
@@ -136,8 +138,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], IngestError> {
-        if self.pos + n > self.buf.len() {
-            return Err(IngestError::DecodeFailed("unexpected EOF in WSJT-X packet".into()));
+        if n > self.buf.len() - self.pos {
+            return Err(IngestError::DecodeFailed(
+                "unexpected EOF in WSJT-X packet".into(),
+            ));
         }
         let slice = &self.buf[self.pos..self.pos + n];
         self.pos += n;
@@ -177,20 +181,45 @@ impl<'a> Cursor<'a> {
         if s.is_empty() { Ok(None) } else { Ok(Some(s)) }
     }
 
-    /// Qt QDateTime: julian_day(i64) + ms_since_midnight(u32) + timespec(u8) [+ offset(i32) if spec==2]
+    /// Qt QDateTime: Julian day, milliseconds since midnight, then the time spec.
     fn read_qdatetime(&mut self) -> Result<(String, String), IngestError> {
+        const SECONDS_PER_DAY: i64 = 86_400;
+        // ADIF dates use a four-digit year. Qt can encode dates outside that range.
+        const ADIF_JULIAN_DAYS: std::ops::RangeInclusive<i64> = 1_721_426..=5_373_484;
+
         let julian_day = self.read_i64()?;
-        let ms = self.read_u32()?;
+        let ms = i64::from(self.read_u32()?);
         let spec = self.read_u8()?;
-        if spec == 2 {
-            let _offset_secs = self.read_u32()?;
+        let offset_secs = match spec {
+            1 => 0,
+            2 => i64::from(self.read_u32()? as i32),
+            _ => {
+                return Err(IngestError::DecodeFailed(format!(
+                    "WSJT-X QDateTime time spec {spec} has no supported UTC offset"
+                )));
+            }
+        };
+        if !ADIF_JULIAN_DAYS.contains(&julian_day)
+            || ms >= SECONDS_PER_DAY * 1000
+            || offset_secs.abs() >= SECONDS_PER_DAY
+        {
+            return Err(IngestError::DecodeFailed("invalid WSJT-X QDateTime".into()));
         }
-        let (y, m, d) = julian_day_to_gregorian(julian_day);
-        let total_secs = ms / 1000;
-        let hh = (total_secs / 3600) % 24;
+
+        let utc_secs = ms / 1000 - offset_secs;
+        let utc_day = julian_day + utc_secs.div_euclid(SECONDS_PER_DAY);
+        if !ADIF_JULIAN_DAYS.contains(&utc_day) {
+            return Err(IngestError::DecodeFailed("invalid WSJT-X UTC date".into()));
+        }
+        let (y, m, d) = julian_day_to_gregorian(utc_day);
+        let total_secs = utc_secs.rem_euclid(SECONDS_PER_DAY);
+        let hh = total_secs / 3600;
         let mm = (total_secs % 3600) / 60;
         let ss = total_secs % 60;
-        Ok((format!("{y:04}{m:02}{d:02}"), format!("{hh:02}{mm:02}{ss:02}")))
+        Ok((
+            format!("{y:04}{m:02}{d:02}"),
+            format!("{hh:02}{mm:02}{ss:02}"),
+        ))
     }
 }
 
@@ -216,6 +245,32 @@ mod tests {
     fn push_str(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
         buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn converts_wsjtx_datetime_offset_across_midnight() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2_440_588i64.to_be_bytes()); // 1970-01-01
+        buf.extend_from_slice(&1_800_000u32.to_be_bytes()); // 00:30
+        buf.push(2);
+        buf.extend_from_slice(&3_600i32.to_be_bytes());
+
+        assert_eq!(
+            Cursor::new(&buf).read_qdatetime().unwrap(),
+            ("19691231".into(), "233000".into())
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_wsjtx_datetimes() {
+        for (day, ms) in [(i64::MAX, 0u32), (2_440_588, 86_400_000)] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&day.to_be_bytes());
+            buf.extend_from_slice(&ms.to_be_bytes());
+            buf.push(1);
+
+            assert!(Cursor::new(&buf).read_qdatetime().is_err());
+        }
     }
 
     #[test]

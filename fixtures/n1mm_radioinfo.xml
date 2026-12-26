@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RadioInfo>
+    <app>N1MM</app>
+    <StationName>SHACK-1</StationName>
+    <RadioNr>1</RadioNr>
+    <Freq>1407400</Freq>
+    <TXFreq>1407400</TXFreq>
+    <Mode>USB</Mode>
+    <OpCall>BG7XXX</OpCall>
+</RadioInfo>

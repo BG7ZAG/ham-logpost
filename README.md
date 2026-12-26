@@ -57,6 +57,27 @@ hamlogpost/
 
 ---
 
+## 快速开始
+
+```bash
+# 运行桌面端（关闭窗口自动最小化到系统托盘后台继续监听）
+cargo run -p desktop-cpui
+
+# 构建单文件便携 Release 版本
+cargo build --release --locked -p desktop-cpui
+
+# 模拟发送一条本机 ADIF UDP 通联日志测试
+cargo run -p udp-replay
+
+# 运行全工作区单元测试
+cargo test --workspace --locked
+```
+
+- **绿色便携数据**：SQLite 数据库 `hamlogpost.db` 与配置文件保存在当前运行目录，卸载时直接删除目录即可清理；敏感令牌（QCS PAT、Webhook Token、WebDAV 密码）安全保存在操作系统密钥环中。
+- **外部 Wasm 插件**：将第三方 `.wasm` 插件放入程序同级 `plugins/` 目录，在桌面端 **“站点插件”** 页点击 **“扫描 plugins/ 目录”** 即可自动加载并在沙箱中运行。
+
+---
+
 ## 设计文档索引
 
 - [01-architecture-design.md](docs/01-architecture-design.md)：总体系统架构、ADR 决策、数据流与里程碑规划

@@ -49,6 +49,11 @@ pub struct QsoRecord {
 }
 
 impl QsoRecord {
+    pub fn valid_source_uid(&self) -> Option<&str> {
+        self.source_uid
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+    }
     /// 生成规范化业务指纹: station|call|band|mode|utc_bucket(分钟级)
     pub fn dedup_key(&self) -> String {
         let station = self

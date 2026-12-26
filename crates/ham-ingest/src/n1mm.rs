@@ -17,18 +17,28 @@ pub fn parse_n1mm_xml(input: &str) -> Result<IngestPacket, IngestError> {
     let mut root_tag: Option<String> = None;
     let mut current_tag: Option<String> = None;
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut depth = 0usize;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name().as_ref().to_string();
-                if root_tag.is_none() {
-                    root_tag = Some(name);
-                } else {
+                if depth == 0 {
+                    if root_tag.replace(name).is_some() {
+                        return Err(IngestError::DecodeFailed("multiple N1MM XML roots".into()));
+                    }
+                } else if depth == 1 {
                     current_tag = Some(name.to_ascii_lowercase());
                 }
+                depth += 1;
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Empty(e)) if depth == 0 => {
+                let name = e.name().as_ref().to_string();
+                if root_tag.replace(name).is_some() {
+                    return Err(IngestError::DecodeFailed("multiple N1MM XML roots".into()));
+                }
+            }
+            Ok(Event::Text(e)) if depth == 2 => {
                 if let Some(tag) = &current_tag {
                     let val = e.as_ref().trim().to_string();
                     if !val.is_empty() {
@@ -37,16 +47,25 @@ pub fn parse_n1mm_xml(input: &str) -> Result<IngestPacket, IngestError> {
                 }
             }
             Ok(Event::End(_)) => {
-                current_tag = None;
+                if depth == 2 {
+                    current_tag = None;
+                }
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    IngestError::DecodeFailed("unmatched N1MM XML closing tag".into())
+                })?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) if depth == 0 => break,
+            Ok(Event::Eof) => {
+                return Err(IngestError::DecodeFailed(
+                    "truncated N1MM XML document".into(),
+                ));
+            }
             Err(err) => return Err(IngestError::DecodeFailed(format!("xml error: {err}"))),
             _ => {}
         }
     }
 
-    let root = root_tag
-        .ok_or_else(|| IngestError::DecodeFailed("empty XML document".into()))?;
+    let root = root_tag.ok_or_else(|| IngestError::DecodeFailed("empty XML document".into()))?;
     let root_lower = root.to_ascii_lowercase();
 
     match root_lower.as_str() {
@@ -54,14 +73,14 @@ pub fn parse_n1mm_xml(input: &str) -> Result<IngestPacket, IngestError> {
             let record = build_qso_from_n1mm(&mut fields, input)?;
             Ok(IngestPacket::Qso {
                 event_type: SyncEventType::Upsert,
-                record,
+                record: Box::new(record),
             })
         }
         "contactdelete" => {
             let record = build_qso_from_n1mm(&mut fields, input)?;
             Ok(IngestPacket::Qso {
                 event_type: SyncEventType::Delete,
-                record,
+                record: Box::new(record),
             })
         }
         "radioinfo" | "spot" | "lookup" | "dynamicresults" => Ok(IngestPacket::Telemetry {
@@ -189,6 +208,13 @@ mod tests {
             }
             _ => panic!("expected Qso packet"),
         }
+    }
+
+    #[test]
+    fn rejects_truncated_or_concatenated_n1mm_contacts() {
+        let contact = "<contactinfo><call>JA1ABC</call><timestamp>2026-12-18 08:30:15</timestamp>";
+        assert!(parse_n1mm_xml(contact).is_err());
+        assert!(parse_n1mm_xml(&format!("{contact}</contactinfo><RadioInfo/>")).is_err());
     }
 
     #[test]

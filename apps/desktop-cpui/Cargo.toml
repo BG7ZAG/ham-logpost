@@ -3,11 +3,26 @@ name = "desktop-cpui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 cpui.workspace = true
 ham-core.workspace = true
 ham-ingest.workspace = true
+ham-plugin-api.workspace = true
+ham-plugin-host.workspace = true
 ham-storage.workspace = true
+ham-sync-engine.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tray-icon.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

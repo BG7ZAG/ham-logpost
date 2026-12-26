@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const PLUGIN_API_VERSION: &str = "1.0.0";
 
@@ -36,7 +37,13 @@ pub enum SyncEventType {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QsoDto {
+    /// 本次推送的关联 ID。旧版插件可省略，宿主保证单个请求内的 dedup_key 唯一。
+    #[serde(default)]
+    pub task_id: Option<i64>,
     pub dedup_key: String,
+    /// QCS 客户端记录 UUID 的持久化输入，重试和编辑时保持不变。仅向 QCS 插件传递。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qcs_identity: Option<String>,
     pub station_callsign: Option<String>,
     pub operator: Option<String>,
     pub my_gridsquare: Option<String>,
@@ -65,6 +72,9 @@ pub struct PushBatchRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordPushOutcome {
+    /// 原样回传请求记录的 task_id；宿主优先按它精确匹配回执
+    #[serde(default)]
+    pub task_id: Option<i64>,
     pub dedup_key: String,
     pub outcome: PushOutcome,
 }
@@ -92,6 +102,25 @@ pub enum HealthCheckOutcome {
     Ok { detail: Option<String> },
     AuthError { reason: String },
     Unreachable { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostHttpRequest {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostHttpResponse {
+    pub status: u16,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[async_trait]
