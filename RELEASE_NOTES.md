@@ -1,53 +1,40 @@
-# HamLogPost v0.1.0-beta.1 发布说明
+# HamLogPost v0.1.0-beta.2 发布说明
 
-**发布日期**：2026-12-26
+**发布日期**：2026-12-28
 
 > Beta 版本面向尝鲜和反馈测试，不建议将本版本作为唯一的通联日志存储工具。请始终保留原始日志或定期导出 ADIF。
 
 ## 主要更新
 
-### 本机 UDP 接收与日志入库
+### Linux 发布包新增系统格式
 
-- 内置本机回环监听预设：N1MM Logger+ `127.0.0.1:12060`、JTDX / WSJT-X `127.0.0.1:2237`、通用 ADIF UDP `127.0.0.1:2238`。
-- 接收状态实时反馈，支持自定义端口、多实例、端口冲突提示和安全热重载。
-- 区分通联报文与遥测报文，`RadioInfo`、`LookupInfo`、`AppInfo`、`Heartbeat` 等不会污染日志统计。
-- SQLite（WAL）本地落库，自动维护按日期、波段、模式汇总的统计。
+- Linux x64 在原有便携 `tar.gz` 基础上，新增三种格式：
+  - `.deb`：适用于 Debian / Ubuntu，`sudo apt install ./hamlogpost-linux-x86_64.deb`
+  - `.rpm`：适用于 Fedora / RHEL，`sudo dnf install ./hamlogpost-linux-x86_64.rpm`
+  - `.AppImage`：通用便携运行，`chmod +x hamlogpost-linux-x86_64.AppImage && ./hamlogpost-linux-x86_64.AppImage`
+- `.deb` / `.rpm` 会安装 `/usr/bin/HamLogPost`、桌面菜单项和图标，并声明 GTK 3 与 AppIndicator 运行依赖；AppImage 同样依赖系统已安装的 GTK 3 与 AppIndicator 运行库。
+- 所有格式仍在推送 `v*` 标签时统一构建并随 GitHub Release 发布。
 
-### 传输协议兼容性
+### 兼容性与测试
 
-- N1MM Logger+ XML：支持 `<contactinfo>`、`<contactreplace>`、`<contactdelete>`、`<LookupInfo>` 等消息；兼容 `3.5` / `3,5` 波段写法和文档中的时间格式。
-- JTDX / WSJT-X：支持 UDP `Type 5`（QSO Logged）与 `Type 12`（Logged ADIF）。
-- 数字模式去重：同一条 FT4 / FST4 / Q65 通联的不同报文表示可归并为一条本地记录，兼容旧版 `MFSK` 子模式数据。
-- 支持重复发送、删除后替换、最终删除以及跨来源精简重放的合并规则。
-
-### 推送与同步队列
-
-- 内置 QCS、QRZ Logbook、Club Log、Wavelog 和通用 HTTP Webhook 站点。
-- 支持每站启用开关、全局/分站自动推送开关与手动补推；关闭自动推送时可本地接收日志，随后手动推送。
-- Outbox 队列支持暂停、指数退避、鉴权失败隔离、死信重推和版本化快照。
-- 推送回执按任务关联 ID 匹配，避免同一分钟内的不同通联共用结果；含糊或缺失的响应不会被误判为成功。
-- 删除记录时使用正确的远端记录标识，并遵守站点删除能力声明。
-
-### 导出、备份与插件
-
-- 支持按日期、来源、竞赛、推送状态与扩展字段导出 ADIF；导出采用完整写入后替换，并保护本地数据库和配置文件。
-- 支持口令加密配置文件（`.hlpconfig`）导入导出，以及 WebDAV 配置备份与恢复。
-- 配置恢复和凭据写入增加失败回滚与状态提示，导出和恢复路径都会避开受保护文件。
-- 外部 Wasm 插件通过隔离沙箱运行，网络访问受域名白名单、超时和限速约束。
+- 新增基于 N1MM Logger+ `1.0.11534` 实际 UDP 报文的回归测试，覆盖本台呼号为空时的新增、修改、删除和重复报文去重。
+- 新增 QCS 插件本地开发环境联调测试（默认忽略，仅在显式配置开发地址与令牌时运行）。
+- 同步更新 README、Beta 测试须知与架构文档中的 Linux 包说明。
 
 ## 下载与运行
 
 - Windows x64：`hamlogpost-windows-x86_64.zip`
-- Linux x64：`hamlogpost-linux-x86_64.tar.gz`
+- Linux x64：`hamlogpost-linux-x86_64.tar.gz`、`hamlogpost-linux-x86_64.deb`、`hamlogpost-linux-x86_64.rpm`、`hamlogpost-linux-x86_64.AppImage`
 - macOS x64：`hamlogpost-macos-x86_64.tar.gz`
 - macOS Apple Silicon：`hamlogpost-macos-aarch64.tar.gz`（在 macOS Intel Runner 上交叉编译生成，无需等待 ARM64 Runner）
 
-解压后直接运行可执行文件。本地数据库 `hamlogpost.db` 保存在运行目录，凭据保存在操作系统密钥环中。详细说明请见 [在线文档](https://bg7zag.github.io/ham-logpost/) 与仓库 `README.md`。
+本地数据库 `hamlogpost.db` 与插件目录 `plugins/` 位于启动时的工作目录。详细说明请见 [在线文档](https://bg7zag.github.io/ham-logpost/) 与仓库 `README.md`。
 
 ## 验证情况与已知限制
 
 - 自动化测试已覆盖入库、去重、旧库迁移、Outbox、ADIF、配置备份、插件回执和 UDP 回环场景。
-- N1MM、JTDX、WSJT-X 相关测试使用官方协议样例进行本机 UDP 回环验证；真实软件和真实日志网站的完整联调仍在持续进行。
+- N1MM Logger+ 真实 UDP 报文（新增、修改、删除、重复）已在本机完成联调验证；JTDX / WSJT-X 与真实日志网站的完整联调仍在持续进行。
+- 本次仅新增 Linux x64 包格式，暂未提供 Linux ARM 等其它架构的安装包。
 - macOS Apple Silicon 版本在 macOS Intel Runner 上交叉编译生成，不需要额外等待 ARM64 Runner 资源。
 - Beta 阶段仍可能存在不同日志软件版本、网络环境或站点接口变化导致的兼容性问题，欢迎反馈日志格式和复现步骤。
 

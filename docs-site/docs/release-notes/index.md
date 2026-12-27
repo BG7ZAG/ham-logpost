@@ -9,6 +9,15 @@ HamLogPost（日志驿站）采用语义化版本号；Beta 版本号包含预�
 
 ## 当前版本
 
+### [v0.1.0-beta.2](/release-notes/v0.1.0-beta.2)
+
+**发布日期**：2026-12-28 · **状态**：公开 Beta
+
+Linux x64 新增 `.deb`、`.rpm`、`.AppImage` 发布包格式，并补充 N1MM Logger+ 真实 UDP 报文回归测试与文档说明。
+
+- [查看完整发布说明](/release-notes/v0.1.0-beta.2)
+- [下载发布包](https://github.com/BG7ZAG/ham-logpost/releases)
+
 ### [v0.1.0-beta.1](/release-notes/v0.1.0-beta.1)
 
 **发布日期**：2026-12-26 · **状态**：公开 Beta
