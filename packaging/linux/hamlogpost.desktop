@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=HamLogPost
+Name[zh_CN]=HamLogPost（日志驿站）
+Comment=Local UDP log aggregator and real-time uploader for amateur radio
+Comment[zh_CN]=业余无线电本机 UDP 日志汇聚与实时推送工具
+Exec=HamLogPost
+Icon=hamlogpost
+Terminal=false
+Categories=Network;Utility;

@@ -83,13 +83,24 @@
 | 平台 | 文件 |
 | :--- | :--- |
 | Windows x64 | `hamlogpost-windows-x86_64.zip` |
-| Linux x64 | `hamlogpost-linux-x86_64.tar.gz` |
+| Linux x64（便携） | `hamlogpost-linux-x86_64.tar.gz` |
+| Linux x64（Debian / Ubuntu） | `hamlogpost-linux-x86_64.deb` |
+| Linux x64（Fedora / RHEL） | `hamlogpost-linux-x86_64.rpm` |
+| Linux x64（AppImage） | `hamlogpost-linux-x86_64.AppImage` |
 | macOS Intel | `hamlogpost-macos-x86_64.tar.gz` |
 | macOS Apple Silicon | `hamlogpost-macos-aarch64.tar.gz` |
 
-解压后直接运行可执行文件（Windows 为 `HamLogPost.exe`，Linux / macOS 为 `HamLogPost`）。发布页同时提供 `SHA256SUMS.txt` 用于校验下载文件。
+便携包解压后直接运行可执行文件（Windows 为 `HamLogPost.exe`，Linux / macOS 为 `HamLogPost`）。Linux 还提供系统包格式，任选一种安装或运行即可：
 
-- **便携数据**：SQLite 数据库 `hamlogpost.db` 保存在运行目录（通常即可执行文件所在目录）；卸载时删除整个目录即可，请先导出 ADIF。
+```bash
+sudo apt install ./hamlogpost-linux-x86_64.deb      # Debian / Ubuntu
+sudo dnf install ./hamlogpost-linux-x86_64.rpm      # Fedora / RHEL
+chmod +x hamlogpost-linux-x86_64.AppImage && ./hamlogpost-linux-x86_64.AppImage
+```
+
+deb / rpm 会安装 `/usr/bin/HamLogPost`、桌面菜单项和图标，并声明 GTK 3 与 AppIndicator 依赖；AppImage 依赖系统已安装的 GTK 3 与 AppIndicator 运行库。发布页同时提供 `SHA256SUMS.txt` 用于校验下载文件。
+
+- **便携数据**：SQLite 数据库 `hamlogpost.db` 与扩展插件目录 `plugins/` 位于启动时的工作目录（在解压目录内直接运行时即为该目录；deb / rpm 从应用菜单启动时通常创建在当前用户主目录）。升级或卸载前请先导出 ADIF 备份。
 - **后台运行**：关闭主窗口后会最小化到系统托盘继续监听；右键托盘图标可“显示主窗口”“立即手动推送”或“退出日志驿站”。
 - **首次使用**：启动后确认“监听端口”页三个内置预设均处于监听状态；按界面里的配置指引在 N1MM、JTDX/WSJT-X 或其他日志软件中填入对应地址和端口；收到心跳或遥测包即表示链路已通。
 - macOS Beta 包未做安装器注册和公证，首次打开如被系统拦截，请按系统安全设置确认来源后运行。

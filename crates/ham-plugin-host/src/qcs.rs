@@ -661,6 +661,64 @@ mod tests {
         (dto, creds)
     }
 
+    // Explicit opt-in only. Never load the desktop keyring or follow a redirect off localhost.
+    #[tokio::test]
+    #[ignore = "requires local qsl-services; QCS_DEV_PAT and QCS_DEV_STATION_ID enable a real test import"]
+    async fn qcs_local_push() {
+        let (mut dto, mut creds) = sample_qcs_record();
+        creds.api_base = "http://127.0.0.1:8803/api".into();
+        let mut plugin = QcsPlugin::new();
+        plugin.http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let authenticated = match (
+            std::env::var("QCS_DEV_PAT"),
+            std::env::var("QCS_DEV_STATION_ID"),
+        ) {
+            (Ok(token), Ok(id)) => {
+                creds.pat_token = token;
+                creds.station_id = id.parse().expect("invalid QCS_DEV_STATION_ID");
+                let station = plugin
+                    .fetch_station_list(&creds.api_base, &creds.pat_token)
+                    .await
+                    .expect("local QCS station lookup failed")
+                    .into_iter()
+                    .find(|s| s.id == creds.station_id)
+                    .expect("test station unavailable");
+                dto.station_callsign = Some(station.callsign.clone());
+                creds.station_callsign = Some(station.callsign);
+                dto.my_gridsquare = None;
+                dto.comment = Some("HamLogPost local integration test".into());
+                true
+            }
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {
+                creds.pat_token = B64.encode(rand::random::<[u8; 16]>());
+                false
+            }
+            _ => panic!("set both QCS_DEV_PAT and QCS_DEV_STATION_ID or neither"),
+        };
+        let response = plugin
+            .push_batch(PushBatchRequest {
+                event_type: SyncEventType::Upsert,
+                records: vec![dto],
+                credentials_json: serde_json::to_string(&creds).unwrap(),
+            })
+            .await;
+        assert_eq!(response.results.len(), 1);
+        let outcome = &response.results[0].outcome;
+        if authenticated {
+            assert!(matches!(outcome, PushOutcome::Synced { .. }), "{outcome:?}");
+        } else {
+            assert!(
+                matches!(outcome, PushOutcome::AuthError { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
     #[test]
     fn converts_dto_to_qcs_payload_with_utc_ms() {
         let (dto, creds) = sample_qcs_record();
