@@ -61,6 +61,7 @@ description: Beta 版本的使用边界、测试检查清单、问题反馈方�
 - 当前内置站点插件（QCS、QRZ Logbook、Club Log、Wavelog、Webhook）均只支持写入 / 更新，**不声明远端删除能力**；需要撤回已上传记录时请到对应站点删除。
 - N1MM、JTDX / WSJT-X 的协议兼容测试基于官方文档样例与本机 UDP 回环验证；与真实软件版本、真实日志网站的完整联调仍在持续进行。
 - macOS Beta 包未做安装器注册和公证，首次打开可能需要在系统设置中确认来源。
+- Linux x64 提供便携 `tar.gz` 以及 `.deb`、`.rpm`、`.AppImage` 格式；`.deb` / `.rpm` 会声明 GTK 3 与 AppIndicator 依赖，AppImage 依赖系统已安装的 GTK 3 与 AppIndicator 运行库。
 - macOS Apple Silicon 版本在 macOS Intel Runner 上交叉编译生成，不依赖 ARM64 Runner 资源；如构建失败，重跑对应标签的构建任务即可。
 - 部分站点接口或认证方式可能随第三方服务调整而变化，遇到问题请及时反馈。
 

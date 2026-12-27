@@ -206,3 +206,54 @@ fn documented_delete_spaced_time_matches_normalized_seconds() {
     };
     assert_eq!(record.time_on_utc, "164338");
 }
+
+// Reduced from N1MM Logger+ 1.0.11534 General Logging in manual USB mode.
+// The station fields were empty and the delete packet omitted frequency and mode.
+#[test]
+fn general_logging_edits_and_cancels_unsent_contact_without_mycall() {
+    let mut db = Storage::open_in_memory().unwrap();
+    db.upsert_plugin_config("qcs-pat", "test", true, true, 0)
+        .unwrap();
+    let common = format!(
+        "<app>N1MM</app><contestnr>0</contestnr><timestamp>2026-12-27 14:45:34</timestamp>\
+         <mycall></mycall><band>14</band><call>JA1ABC</call><ID>{ID}</ID>"
+    );
+    let contact = |tag: &str, rst: &str, comment: &str| {
+        format!(
+            "<{tag}>{common}<contestname>DX</contestname><operator></operator>\
+             <rxfreq>1420000</rxfreq><txfreq>1420000</txfreq><mode>USB</mode>\
+             <snt>59</snt><rcv>{rst}</rcv><comment>{comment}</comment></{tag}>"
+        )
+    };
+    let ingest = |db: &mut Storage, xml: &str, now| {
+        let IngestPacket::Qso { event_type, record } = parse_n1mm_xml(xml).unwrap() else {
+            panic!("expected a contact event")
+        };
+        let hash = frame_payload_hash("n1mm", xml.as_bytes());
+        db.ingest_qso_with_frame_dedup(&hash, "n1mm", &record, event_type, now, 10_000)
+            .unwrap()
+    };
+    let add = contact("contactinfo", "57", "HAMLOGPOST TEST");
+    let edit = contact("contactreplace", "58", "HAMLOGPOST EDIT");
+    let (id, queued) = ingest(&mut db, &add, 1).unwrap();
+    assert_eq!(queued, 1);
+    assert_eq!(ingest(&mut db, &edit, 2), Some((id, 1)));
+    assert_eq!(ingest(&mut db, &edit, 20_000), Some((id, 0)));
+    assert_eq!(ingest(&mut db, &edit, 20_001), None);
+    let saved = db.load_qso_detail(id).unwrap().unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.station_callsign, None);
+    assert_eq!(saved.freq_mhz, Some(14.2));
+    assert_eq!(saved.band, "20M");
+    assert_eq!(saved.mode, "SSB");
+    assert_eq!(saved.rst_rcvd.as_deref(), Some("58"));
+    assert_eq!(saved.comment.as_deref(), Some("HAMLOGPOST EDIT"));
+    let delete = format!("<contactdelete>{common}</contactdelete>");
+    assert_eq!(ingest(&mut db, &delete, 20_002).unwrap().0, id);
+    assert_eq!(db.count_active_qsos().unwrap(), 0);
+    assert!(
+        db.claim_due_outbox("qcs-pat", 30_000, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
