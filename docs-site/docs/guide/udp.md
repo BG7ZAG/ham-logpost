@@ -43,7 +43,8 @@ HamLogPost 在本机回环地址上监听 UDP 报文，把不同日志软件的�
 | `timestamp` | `YYYY-MM-DD HH:MM:SS`（UTC） |
 | `txfreq` / `rxfreq` | 单位为 10 Hz，转换为 MHz |
 | `band` | 支持 MHz 波段标签，如 `3.5` / `3,5`、`7.0`、`14.0`、`28.0`、`144.0`、`430.0` 等，归一化为 ADIF 波段 |
-| `mycall` / `operator` | 本台呼号 / 操作员 |
+| `mycall` / `stationprefix` | 优先读取 `mycall`，为空时使用 `stationprefix`，保留 `/M` 等后缀 |
+| `operator` | 操作员呼号，单独保存，不作为本台呼号 |
 | `snt` / `rcv` | 信号报告 |
 | `sntnr` / `rcvnr` | 序号 |
 | `contestname`、`gridsquare`、`comment`、`power` | 比赛名、网格、备注、功率 |

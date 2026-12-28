@@ -55,7 +55,10 @@ pub fn qso_dto_to_adif(dto: &QsoDto) -> String {
         for (k, v) in map {
             let key = k.trim().to_ascii_uppercase();
             let val = v.trim();
-            if !key.is_empty() && !val.is_empty() {
+            if !key.is_empty()
+                && !val.is_empty()
+                && !matches!(key.as_str(), "STATION_CALLSIGN" | "OPERATOR")
+            {
                 push_field(&mut out, &key, val);
             }
         }
@@ -79,7 +82,7 @@ mod tests {
             dedup_key: "BG7ZA|JA1ABC|20M|FT8|202612230015".into(),
             qcs_identity: None,
             station_callsign: Some("BG7ZA".into()),
-            operator: None,
+            operator: Some("BG7ZAG".into()),
             my_gridsquare: Some("OL50".into()),
             callsign: "JA1ABC".into(),
             qso_date_utc: "20261223".into(),
@@ -93,7 +96,9 @@ mod tests {
             gridsquare: Some("PM95".into()),
             contest_name: None,
             comment: None,
-            extra_adif_json: Some(r#"{"SAT_NAME":"AO-7"}"#.into()),
+            extra_adif_json: Some(
+                r#"{"SAT_NAME":"AO-7","station_callsign":"WRONG","OPERATOR":"WRONG"}"#.into(),
+            ),
             remote_ref_id: None,
         };
         let adif = qso_dto_to_adif(&dto);
@@ -102,5 +107,18 @@ mod tests {
         assert!(adif.contains("<FREQ:9>14.074000"));
         assert!(adif.contains("<SAT_NAME:4>AO-7"));
         assert!(adif.ends_with("<EOR>"));
+        assert!(adif.contains("<STATION_CALLSIGN:5>BG7ZA"));
+        assert!(adif.contains("<OPERATOR:6>BG7ZAG"));
+        assert!(!adif.contains("WRONG"));
+
+        let mut missing = dto.clone();
+        missing.station_callsign = None;
+        let mut rejected = Vec::new();
+        let valid = crate::station_records(vec![dto, missing], Some(" bg7zag/m "), &mut rejected);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(valid.len(), 1);
+        let filled = qso_dto_to_adif(&valid[0]);
+        assert!(filled.contains("<STATION_CALLSIGN:8>BG7ZAG/M"));
+        assert!(filled.contains("<OPERATOR:6>BG7ZAG"));
     }
 }

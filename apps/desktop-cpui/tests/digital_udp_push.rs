@@ -95,7 +95,7 @@ async fn ingest(mode: DecoderMode, frames: Vec<Vec<u8>>) -> Storage {
     db
 }
 
-async fn check_http(mut db: Storage, expected_call: &str, test_retry: bool) -> Value {
+async fn webhook_sink(test_retry: bool) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let creds = json!({"url":format!("http://{}/logs",server.local_addr().unwrap())}).to_string();
     let sink = tokio::spawn(async move {
@@ -140,6 +140,11 @@ async fn check_http(mut db: Storage, expected_call: &str, test_retry: bool) -> V
         }
         payloads
     });
+    (creds, sink)
+}
+
+async fn check_http(mut db: Storage, expected_call: &str, test_retry: bool) -> Value {
+    let (creds, sink) = webhook_sink(test_retry).await;
     let registry = PluginRegistry::new();
     registry.register(Arc::new(WebhookPlugin::new()));
     let first = dispatch_plugin_once(&mut db, &registry, "webhook-builtin", &creds, 100)
@@ -215,7 +220,7 @@ async fn wsjtx_schema3_logged_adif_pushes_once() {
 #[tokio::test]
 async fn raw_adif_udp_replay_pushes_one_record() {
     let msg =
-        b"<CALL:6>JA1XYZ<QSO_DATE:8>20261218<TIME_ON:6>090000<BAND:3>40M<MODE:2>CW<EOR>".to_vec();
+        b"<CALL:6>JA1XYZ<QSO_DATE:8>20261218<TIME_ON:6>090000<BAND:3>40M<MODE:2>CW<STATION_CALLSIGN:6>BG7XXX<EOR>".to_vec();
     let db = ingest(DecoderMode::AdifUdp, vec![msg.clone(), msg]).await;
     assert_eq!(check_http(db, "JA1XYZ", false).await["band"], "40M");
 }
@@ -238,4 +243,23 @@ async fn ft4_native_and_adif_representations_should_create_one_record() {
             assert_eq!(qso["submode"], alias);
         }
     }
+}
+
+#[tokio::test]
+async fn webhook_skips_operator_only_record_without_blocking_station_record() {
+    let missing = b"<CALL:6>JA1XYZ<QSO_DATE:8>20261218<TIME_ON:6>090000<BAND:3>40M<MODE:2>CW<OPERATOR:6>BG7ZAG<EOR>";
+    let valid = b"<CALL:6>JA1ABC<QSO_DATE:8>20261218<TIME_ON:6>091000<BAND:3>40M<MODE:2>CW<OPERATOR:6>BG7ZAG<STATION_CALLSIGN:8>BG7ZAG/M<EOR>";
+    let mut db = ingest(DecoderMode::AdifUdp, vec![missing.to_vec(), valid.to_vec()]).await;
+    let (creds, sink) = webhook_sink(false).await;
+    let registry = PluginRegistry::new();
+    registry.register(Arc::new(WebhookPlugin::new()));
+    let report = dispatch_plugin_once(&mut db, &registry, "webhook-builtin", &creds, 100)
+        .await
+        .unwrap();
+    assert_eq!((report.synced, report.dead_lettered), (1, 1));
+    assert_eq!(db.count_active_qsos().unwrap(), 2);
+    let body = &sink.await.unwrap()[0];
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["station_callsign"], "BG7ZAG/M");
+    assert_eq!(body[0]["operator"], "BG7ZAG");
 }

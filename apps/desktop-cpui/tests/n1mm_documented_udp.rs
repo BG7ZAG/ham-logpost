@@ -257,3 +257,21 @@ fn general_logging_edits_and_cancels_unsent_contact_without_mycall() {
             .is_empty()
     );
 }
+
+#[test]
+fn station_prefix_fills_only_missing_mycall_and_preserves_operator() {
+    for (mycall, prefix, expected) in [
+        ("BG7ZAG/M", "BG7ZAG", Some("BG7ZAG/M")),
+        ("  ", "BG7ZAG/M", Some("BG7ZAG/M")),
+        ("", "", None),
+    ] {
+        let xml = format!(
+            "<contactinfo><timestamp>2026-12-28 01:46:12</timestamp><mycall>{mycall}</mycall><stationprefix>{prefix}</stationprefix><operator>BG7ZAG</operator><call>JA1ABC</call></contactinfo>"
+        );
+        let IngestPacket::Qso { record, .. } = parse_n1mm_xml(&xml).unwrap() else {
+            panic!("expected QSO")
+        };
+        assert_eq!(record.station_callsign.as_deref(), expected);
+        assert_eq!(record.operator.as_deref(), Some("BG7ZAG"));
+    }
+}

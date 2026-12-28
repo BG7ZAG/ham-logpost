@@ -182,7 +182,7 @@ impl SyncPlugin for WavelogPlugin {
         }
 
         let mut results = Vec::with_capacity(req.records.len());
-        for record in req.records {
+        for record in crate::station_records(req.records, None, &mut results) {
             let adif = qso_dto_to_adif(&record);
             let payload = WavelogQsoReq {
                 key: creds.api_key.trim(),

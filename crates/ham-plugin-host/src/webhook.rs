@@ -132,20 +132,21 @@ impl SyncPlugin for WebhookPlugin {
             }
         };
 
-        let body = match serde_json::to_vec(&req.records) {
+        let mut results = Vec::with_capacity(req.records.len());
+        let records = crate::station_records(req.records, None, &mut results);
+        if records.is_empty() {
+            return PushBatchResponse { results };
+        }
+        let body = match serde_json::to_vec(&records) {
             Ok(b) => b,
             Err(e) => {
-                let results = req
-                    .records
-                    .into_iter()
-                    .map(|r| RecordPushOutcome {
-                        task_id: r.task_id,
-                        dedup_key: r.dedup_key,
-                        outcome: PushOutcome::PermanentError {
-                            reason: format!("serialize error: {e}"),
-                        },
-                    })
-                    .collect();
+                results.extend(records.into_iter().map(|r| RecordPushOutcome {
+                    task_id: r.task_id,
+                    dedup_key: r.dedup_key,
+                    outcome: PushOutcome::PermanentError {
+                        reason: format!("serialize error: {e}"),
+                    },
+                }));
                 return PushBatchResponse { results };
             }
         };
@@ -183,15 +184,11 @@ impl SyncPlugin for WebhookPlugin {
             },
         };
 
-        let results = req
-            .records
-            .into_iter()
-            .map(|r| RecordPushOutcome {
-                task_id: r.task_id,
-                dedup_key: r.dedup_key,
-                outcome: outcome.clone(),
-            })
-            .collect();
+        results.extend(records.into_iter().map(|r| RecordPushOutcome {
+            task_id: r.task_id,
+            dedup_key: r.dedup_key,
+            outcome: outcome.clone(),
+        }));
 
         PushBatchResponse { results }
     }
