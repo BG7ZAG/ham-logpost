@@ -1,45 +1,22 @@
-# HamLogPost v0.1.0-beta.2 发布说明
+# HamLogPost v0.1.0-beta.3 发布说明
 
 **发布日期**：2026-12-28
 
-> Beta 版本面向尝鲜和反馈测试，不建议将本版本作为唯一的通联日志存储工具。请始终保留原始日志或定期导出 ADIF。
+## 本台呼号与操作员
 
-## 主要更新
+- N1MM Logger+ 接收优先读取 `mycall`，为空时使用 `stationprefix`，保留 `/M`、`/P` 等后缀。操作员呼号单独保存。
+- QCS 和 Club Log 在日志缺少本台呼号时使用站点配置的呼号。两者都有值时会核对完整呼号，忽略大小写和首尾空格。推送时补填的呼号不会改写本地记录。
+- QRZ Logbook、Wavelog 和 Webhook 需要日志提供本台呼号。升级前请确认日志软件已设置台站信息，尤其是只填写了操作员的用户。
+- 本台呼号缺失或冲突时，对应站点的该条任务进入死信队列。其他正常记录继续上传。核对日志和站点配置后可重新推送。
 
-### Linux 发布包新增系统格式
+## 升级与验证
 
-- Linux x64 在原有便携 `tar.gz` 基础上，新增三种格式：
-  - `.deb`：适用于 Debian / Ubuntu，`sudo apt install ./hamlogpost-linux-x86_64.deb`
-  - `.rpm`：适用于 Fedora / RHEL，`sudo dnf install ./hamlogpost-linux-x86_64.rpm`
-  - `.AppImage`：通用便携运行，`chmod +x hamlogpost-linux-x86_64.AppImage && ./hamlogpost-linux-x86_64.AppImage`
-- `.deb` / `.rpm` 会安装 `/usr/bin/HamLogPost`、桌面菜单项和图标，并声明 GTK 3 与 AppIndicator 运行依赖；AppImage 同样依赖系统已安装的 GTK 3 与 AppIndicator 运行库。
-- 所有格式仍在推送 `v*` 标签时统一构建并随 GitHub Release 发布。
+升级前建议导出 ADIF、备份配置和本地数据库。此版本沿用现有数据库结构。
 
-### 兼容性与测试
+已补充 N1MM 移动台呼号、台站冲突和 Webhook 混批上传回归测试。Beta 版本请保留原始日志。
 
-- 新增基于 N1MM Logger+ `1.0.11534` 实际 UDP 报文的回归测试，覆盖本台呼号为空时的新增、修改、删除和重复报文去重。
-- 新增 QCS 插件本地开发环境联调测试（默认忽略，仅在显式配置开发地址与令牌时运行）。
-- 同步更新 README、Beta 测试须知与架构文档中的 Linux 包说明。
+## 下载
 
-## 下载与运行
+Windows x64 提供 ZIP，Linux x64 提供 tar.gz、deb、rpm 和 AppImage，macOS 提供 Intel 和 Apple Silicon 两种 tar.gz。下载后可用 SHA256SUMS.txt 校验。
 
-- Windows x64：`hamlogpost-windows-x86_64.zip`
-- Linux x64：`hamlogpost-linux-x86_64.tar.gz`、`hamlogpost-linux-x86_64.deb`、`hamlogpost-linux-x86_64.rpm`、`hamlogpost-linux-x86_64.AppImage`
-- macOS x64：`hamlogpost-macos-x86_64.tar.gz`
-- macOS Apple Silicon：`hamlogpost-macos-aarch64.tar.gz`（在 macOS Intel Runner 上交叉编译生成，无需等待 ARM64 Runner）
-
-本地数据库 `hamlogpost.db` 与插件目录 `plugins/` 位于启动时的工作目录。详细说明请见 [在线文档](https://bg7zag.github.io/ham-logpost/) 与仓库 `README.md`。
-
-## 验证情况与已知限制
-
-- 自动化测试已覆盖入库、去重、旧库迁移、Outbox、ADIF、配置备份、插件回执和 UDP 回环场景。
-- N1MM Logger+ 真实 UDP 报文（新增、修改、删除、重复）已在本机完成联调验证；JTDX / WSJT-X 与真实日志网站的完整联调仍在持续进行。
-- 本次仅新增 Linux x64 包格式，暂未提供 Linux ARM 等其它架构的安装包。
-- macOS Apple Silicon 版本在 macOS Intel Runner 上交叉编译生成，不需要额外等待 ARM64 Runner 资源。
-- Beta 阶段仍可能存在不同日志软件版本、网络环境或站点接口变化导致的兼容性问题，欢迎反馈日志格式和复现步骤。
-
-## 反馈
-
-请通过 GitHub Issues 提交问题，并附上脱敏后的诊断包、软件版本和操作步骤。请勿上传未脱敏的通联日志、口令、API Key 或 PAT。
-
-**开源协议**：MIT OR Apache-2.0
+[查看 GitHub Releases](https://github.com/BG7ZAG/ham-logpost/releases) · [使用文档](https://bg7zag.github.io/ham-logpost/)

@@ -5,7 +5,7 @@ description: Beta 版本的使用边界、测试检查清单、问题反馈方�
 
 # Beta 测试须知
 
-感谢参与 HamLogPost（日志驿站）`v0.1.0-beta.1` 测试！Beta 版本面向尝鲜和反馈测试，请在了解以下边界的前提下使用。
+感谢参与 HamLogPost（日志驿站）`v0.1.0-beta.3` 测试！Beta 版本面向尝鲜和反馈测试，请在了解以下边界的前提下使用。
 
 ::: warning 请保留原始日志
 **不建议将 Beta 版本作为唯一的通联日志存储工具。** 请始终保留 N1MM、JTDX、WSJT-X 等原始软件中的数据，并定期使用“导出 ADIF”备份。Beta 阶段仍可能存在不同日志软件版本、网络环境或日志网站接口变化导致的兼容性问题。
@@ -38,7 +38,7 @@ description: Beta 版本的使用边界、测试检查清单、问题反馈方�
 
 请通过 [GitHub Issues](https://github.com/BG7ZAG/ham-logpost/issues) 提交问题，并尽量附上：
 
-- **程序版本**：`v0.1.0-beta.1` 及下载文件名
+- **程序版本**：`v0.1.0-beta.3` 及下载文件名
 - **操作系统**：Windows / Linux / macOS 及版本、架构
 - **日志软件与版本**：如 N1MM Logger+、JTDX、WSJT-X、Log4OM 等
 - **复现步骤**：从启动到出现问题的操作顺序

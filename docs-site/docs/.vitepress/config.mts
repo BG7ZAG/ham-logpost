@@ -54,6 +54,7 @@ export default defineConfig({
         {
           text: '发布说明',
           items: [
+            { text: 'v0.1.0-beta.3', link: '/release-notes/v0.1.0-beta.3' },
             { text: 'v0.1.0-beta.2', link: '/release-notes/v0.1.0-beta.2' },
             { text: 'v0.1.0-beta.1', link: '/release-notes/v0.1.0-beta.1' },
           ],

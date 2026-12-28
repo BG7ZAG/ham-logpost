@@ -9,11 +9,11 @@
 <p align="center">
   <a href="https://bg7zag.github.io/ham-logpost/">在线文档</a> ·
   <a href="https://github.com/BG7ZAG/ham-logpost/releases">下载 Beta</a> ·
-  <a href="RELEASE_NOTES.md">v0.1.0-beta.1 发布说明</a> ·
+  <a href="RELEASE_NOTES.md">v0.1.0-beta.3 发布说明</a> ·
   <a href="https://github.com/BG7ZAG/ham-logpost/issues">问题反馈</a>
 </p>
 
-> **当前版本：`v0.1.0-beta.1`（2026-12-26）**
+> **当前版本：`v0.1.0-beta.3`（2026-12-28）**
 > Beta 版本面向尝鲜与反馈测试，不建议作为唯一的通联日志存储工具。请始终保留原始日志，并定期导出 ADIF 备份。
 
 - **中文名称**：日志驿站
