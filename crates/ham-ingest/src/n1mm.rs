@@ -133,7 +133,9 @@ fn build_qso_from_n1mm(
 
     Ok(QsoRecord {
         source_uid: fields.remove("id"),
-        station_callsign: fields.remove("mycall"),
+        station_callsign: fields
+            .remove("mycall")
+            .or_else(|| fields.remove("stationprefix")),
         operator: fields.remove("operator"),
         my_gridsquare: None,
         callsign: callsign.to_ascii_uppercase(),

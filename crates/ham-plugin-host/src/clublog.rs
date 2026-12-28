@@ -186,7 +186,7 @@ impl SyncPlugin for ClubLogPlugin {
 
         let call = creds.callsign.trim().to_ascii_uppercase();
         let mut results = Vec::with_capacity(req.records.len());
-        for record in req.records {
+        for record in crate::station_records(req.records, Some(&call), &mut results) {
             let adif = qso_dto_to_adif(&record);
             let form = [
                 ("email", creds.email.trim()),

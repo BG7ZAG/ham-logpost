@@ -1,4 +1,4 @@
-﻿pub mod adif;
+pub mod adif;
 pub mod clublog;
 pub mod qcs;
 pub mod qrz;
@@ -14,12 +14,54 @@ pub use wasm::{WasmPlugin, is_url_allowed};
 pub use wavelog::{WAVELOG_PLUGIN_ID, WavelogCredentials, WavelogPlugin};
 pub use webhook::WebhookPlugin;
 
-use ham_plugin_api::{PluginManifest, SyncPlugin};
+use ham_plugin_api::{PluginManifest, PushOutcome, QsoDto, RecordPushOutcome, SyncPlugin};
+
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tracing::warn;
+
+/// 操作员可以使用其他台站。比较完整呼号（含前后缀），只补填推送副本。
+fn station_call(record: &QsoDto, configured: Option<&str>) -> Result<String, String> {
+    let logged = record
+        .station_callsign
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let configured = configured.map(str::trim).filter(|s| !s.is_empty());
+    match (logged, configured) {
+        (Some(source), Some(target)) if !source.eq_ignore_ascii_case(target) => Err(format!(
+            "日志本台呼号 {source} 与站点配置呼号 {target} 不一致，请核对台站后重推"
+        )),
+        (Some(call), _) | (None, Some(call)) => Ok(call.to_ascii_uppercase()),
+        (None, None) => Err("缺少本台呼号，请在日志软件或支持台站配置的插件中补充后重推".into()),
+    }
+}
+
+fn station_records(
+    records: Vec<QsoDto>,
+    configured: Option<&str>,
+    results: &mut Vec<RecordPushOutcome>,
+) -> Vec<QsoDto> {
+    records
+        .into_iter()
+        .filter_map(|mut record| match station_call(&record, configured) {
+            Ok(call) => {
+                record.station_callsign = Some(call);
+                Some(record)
+            }
+            Err(reason) => {
+                results.push(RecordPushOutcome {
+                    task_id: record.task_id,
+                    dedup_key: record.dedup_key,
+                    outcome: PushOutcome::PermanentError { reason },
+                });
+                None
+            }
+        })
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum PluginHostError {

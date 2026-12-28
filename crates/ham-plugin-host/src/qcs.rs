@@ -429,19 +429,7 @@ fn dto_to_qcs_item(
         .as_deref()
         .filter(|identity| !identity.trim().is_empty())
         .ok_or_else(|| "缺少持久化的 QCS 通联标识".to_string())?;
-    let worked = dto
-        .station_callsign
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| dto.operator.as_deref().filter(|s| !s.trim().is_empty()))
-        .or_else(|| {
-            creds
-                .station_callsign
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .map(|s| s.trim().to_ascii_uppercase())
-        .ok_or_else(|| "缺少本台呼号（请在日志软件或 QCS 插件中设置台站呼号）".to_string())?;
+    let worked = crate::station_call(dto, creds.station_callsign.as_deref())?;
 
     let date_ms = parse_utc_to_unix_ms(&dto.qso_date_utc, &dto.time_on_utc)?;
 
@@ -717,6 +705,30 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn qcs_resolves_station_independently_of_operator() {
+        let (mut dto, mut creds) = sample_qcs_record();
+        dto.operator = Some("BG7ZAG".into());
+        creds.station_callsign = Some(" bg7zag/m ".into());
+        assert!(
+            dto_to_qcs_item(&dto, &creds, 1)
+                .unwrap_err()
+                .contains("不一致")
+        );
+        for logged in [None, Some("  "), Some("BG7ZAG/M")] {
+            dto.station_callsign = logged.map(str::to_owned);
+            assert_eq!(dto_to_qcs_item(&dto, &creds, 1).unwrap().worked, "BG7ZAG/M");
+        }
+        creds.station_callsign = None;
+        assert_eq!(dto_to_qcs_item(&dto, &creds, 1).unwrap().worked, "BG7ZAG/M");
+        dto.station_callsign = None;
+        assert!(
+            dto_to_qcs_item(&dto, &creds, 1)
+                .unwrap_err()
+                .contains("缺少本台呼号")
+        );
     }
 
     #[test]

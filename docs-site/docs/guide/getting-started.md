@@ -8,7 +8,7 @@ description: 下载、启动 HamLogPost（日志驿站），并完成首次日�
 HamLogPost（日志驿站）是一款面向业余无线电（HAM）爱好者的跨平台**本机 UDP 日志汇聚与插件化实时推送工具**。它在本机监听 N1MM Logger+、JTDX / WSJT-X 和通用 ADIF UDP 广播，把通联日志去重后落入本地 SQLite 数据库，并按你的设置自动或手动推送到 QCS、QRZ Logbook、Club Log、Wavelog、Webhook 或第三方 Wasm 插件站点。
 
 ::: warning Beta 版本提示
-当前公开测试版本为 **`v0.1.0-beta.1`**。Beta 版本面向尝鲜和反馈测试，不建议作为唯一的通联日志存储工具。请始终保留原始日志，并定期导出 ADIF 备份。
+当前公开测试版本为 **`v0.1.0-beta.3`**。Beta 版本面向尝鲜和反馈测试，不建议作为唯一的通联日志存储工具。请始终保留原始日志，并定期导出 ADIF 备份。
 :::
 
 ## 系统要求
