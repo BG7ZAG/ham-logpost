@@ -13,7 +13,7 @@ hero:
       link: /guide/getting-started
     - theme: alt
       text: 查看发布说明
-      link: /release-notes/v0.1.0-beta.3
+      link: /release-notes/v0.1.0-beta.4
     - theme: alt
       text: GitHub
       link: https://github.com/BG7ZAG/ham-logpost
@@ -34,7 +34,7 @@ features:
 
 ## 当前状态
 
-当前公开测试版本为 **`v0.1.0-beta.3`**。Beta 版本适合尝鲜和小范围测试，请保留原始通联日志，并避免将其作为唯一日志存储工具。
+当前公开测试版本为 **`v0.1.0-beta.4`**。Beta 版本适合尝鲜和小范围测试，请保留原始通联日志，并避免将其作为唯一日志存储工具。
 
 ## 支持的本机端口
 
