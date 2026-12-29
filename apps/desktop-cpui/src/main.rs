@@ -6,8 +6,8 @@ mod tray;
 
 use adif_export::{WriteMode, validate_target, write_adif_atomically, write_bytes_atomically};
 use cpui::{
-    App, AppControl, Appearance, BaseColor, Bitmap, Color, FileDialog, IconName, Locale, Options,
-    Rect, Sizing, Style, Theme, Ui, Waker, Window,
+    App, AppControl, Appearance, BaseColor, Bitmap, Color, FileDialog, Font, Gradient, IconName,
+    Locale, Options, Painter, Rect, Sizing, Style, Theme, Ui, Waker, Window,
 };
 use ham_core::{SyncEventType, frame_payload_hash};
 use ham_ingest::{
@@ -23,7 +23,7 @@ use ham_plugin_host::{
 use ham_storage::secrets;
 use ham_storage::{
     AdifExportOptions, BandModeStat, FailedOutboxItem, ListenerBackupRow, PluginSyncSummary,
-    QsoDetailView, Storage, WebDavClient, inspect_backup_header,
+    QsoDetailView, QsoFilter, QsoSummaryRow, Storage, WebDavClient, inspect_backup_header,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -299,11 +299,51 @@ struct RestoredUiState {
 }
 
 #[derive(Debug, Clone, Default)]
+struct WarehouseFilter {
+    query: String,
+    band: String,
+    mode: String,
+    source_app: String,
+    date_from: String,
+    date_to: String,
+    only_unsynced: bool,
+}
+
+impl WarehouseFilter {
+    fn to_storage_filter(&self) -> QsoFilter {
+        let opt = |s: &str| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        QsoFilter {
+            query: self.query.trim().to_string(),
+            band: opt(&self.band),
+            mode: opt(&self.mode),
+            source_app: opt(&self.source_app),
+            date_from: opt(&self.date_from),
+            date_to: opt(&self.date_to),
+            only_unsynced: self.only_unsynced,
+            since_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct AppSnapshot {
     listeners: Vec<ListenerStatusSnapshot>,
-    recent_qsos: Vec<UiQsoItem>,
-    qso_page: usize,
-    qso_page_total: usize,
+    /// 本次运行启动时间（毫秒），首页仅展示此后接收的日志
+    session_start_ms: i64,
+    session_qsos: Vec<UiQsoItem>,
+    session_qso_total: usize,
+    warehouse_qsos: Vec<UiQsoItem>,
+    warehouse_page: usize,
+    warehouse_total: usize,
+    warehouse_bands: Vec<String>,
+    warehouse_modes: Vec<String>,
     selected_qso_detail: Option<QsoDetailView>,
     band_mode_stats: Vec<BandModeStat>,
     failed_outbox: Vec<FailedOutboxItem>,
@@ -341,6 +381,10 @@ enum BackendCmd {
         port: u16,
     },
     SetGlobalAutoPush(bool),
+    SetSiteAutoPush {
+        plugin_id: String,
+        auto_push: bool,
+    },
     UpdateQcsPlugin {
         enabled: bool,
         auto_push: bool,
@@ -363,8 +407,8 @@ enum BackendCmd {
     RetryOutboxItem(i64),
     RetryAllFailed,
     RebuildStats,
-    QueryQsos {
-        query: String,
+    QueryWarehouse {
+        filter: WarehouseFilter,
         page: usize,
     },
     LoadQsoDetail(i64),
@@ -575,6 +619,7 @@ struct PortInputState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavPage {
     Dashboard,
+    Logs,
     Listeners,
     Plugins,
     Backup,
@@ -593,7 +638,14 @@ struct HamLogPostApp {
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
     last_toast_seq: u64,
     last_restored_seq: u64,
-    qso_search_query: String,
+    // 日志仓库筛选状态
+    logs_query: String,
+    logs_band: String,
+    logs_mode: String,
+    logs_source: String,
+    logs_date_from: String,
+    logs_date_to: String,
+    logs_only_unsynced: bool,
     global_auto_push: bool,
     port_inputs: Vec<PortInputState>,
     // QCS（QSL 认证系统）插件状态
@@ -680,7 +732,7 @@ impl HamLogPostApp {
                         "打开 N1MM Logger+ → Config → Configure Ports... → Broadcast Data → 勾选 Contacts 和 Radio，目标地址填 127.0.0.1:12060（如修改端口请保持一致）。",
                     ),
                     "jtdx" => (
-                        "JTDX / WSJT-X",
+                        "JTDX/WSJT-X",
                         "打开 JTDX / WSJT-X → 设置（Settings）→ 报告（Reporting）→ 勾选“UDP 服务器”及“接受 UDP 请求”，地址填 127.0.0.1，端口填 2237。",
                     ),
                     "adif_udp" => (
@@ -807,6 +859,7 @@ impl HamLogPostApp {
         let mut init_snap = AppSnapshot {
             storage_degraded,
             storage_error,
+            session_start_ms: now_ms(),
             ..Default::default()
         };
         if storage_degraded {
@@ -815,7 +868,7 @@ impl HamLogPostApp {
                 true,
             );
         }
-        refresh_db_snapshot(&storage, &mut init_snap, "", 0);
+        refresh_db_snapshot(&storage, &mut init_snap, &WarehouseFilter::default(), 0);
         drop(storage);
 
         let mut external_modes = BTreeMap::new();
@@ -867,7 +920,13 @@ impl HamLogPostApp {
             cmd_tx,
             last_toast_seq: 0,
             last_restored_seq: 0,
-            qso_search_query: String::new(),
+            logs_query: String::new(),
+            logs_band: String::new(),
+            logs_mode: String::new(),
+            logs_source: String::new(),
+            logs_date_from: String::new(),
+            logs_date_to: String::new(),
+            logs_only_unsynced: false,
             global_auto_push,
             port_inputs,
             qcs_mode,
@@ -949,6 +1008,21 @@ impl HamLogPostApp {
             + usize::from(self.is_clublog_configured())
             + usize::from(self.is_wavelog_configured())
             + usize::from(self.is_webhook_configured())
+    }
+
+    /// 已配置且处于启用状态的站点数（停用站点不在首页展示）
+    fn enabled_site_count(&self) -> usize {
+        usize::from(self.is_qcs_configured() && self.qcs_mode != SitePushMode::Disabled)
+            + usize::from(self.is_qrz_configured() && self.qrz_mode != SitePushMode::Disabled)
+            + usize::from(
+                self.is_clublog_configured() && self.clublog_mode != SitePushMode::Disabled,
+            )
+            + usize::from(
+                self.is_wavelog_configured() && self.wavelog_mode != SitePushMode::Disabled,
+            )
+            + usize::from(
+                self.is_webhook_configured() && self.webhook_mode != SitePushMode::Disabled,
+            )
     }
 
     fn send_qrz_update(&self) {
@@ -1050,6 +1124,143 @@ impl HamLogPostApp {
         });
     }
 
+    /// 自绘顶部标题栏：品牌标识 + 运行状态胶囊 + UTC 时钟 + 窗口控制按钮
+    fn render_title_bar(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
+        let t = ui.theme();
+        let pal = Palette::from_theme(t);
+        let logo = self.logo.as_ref();
+        let active_listeners = snap
+            .listeners
+            .iter()
+            .filter(|l| matches!(l.state, ListenerState::Listening { .. }))
+            .count();
+        let listener_total = self.port_inputs.len();
+        let has_tray = self.tray.is_some();
+        let maximized = ui.window_maximized();
+
+        let listen_color = if active_listeners > 0 {
+            pal.green
+        } else {
+            pal.slate
+        };
+        let listen_text = format!("监听 {active_listeners}/{listener_total}");
+        // 标题栏状态需与站点实际配置一致：只统计已启用且开启自动推送的站点
+        let site_states = [
+            (self.is_qcs_configured(), self.qcs_mode),
+            (self.is_qrz_configured(), self.qrz_mode),
+            (self.is_clublog_configured(), self.clublog_mode),
+            (self.is_wavelog_configured(), self.wavelog_mode),
+            (self.is_webhook_configured(), self.webhook_mode),
+        ];
+        let enabled_sites = site_states
+            .iter()
+            .filter(|(configured, mode)| *configured && *mode != SitePushMode::Disabled)
+            .count();
+        let auto_sites = site_states
+            .iter()
+            .filter(|(configured, mode)| *configured && *mode == SitePushMode::Auto)
+            .count();
+        let (push_color, push_text) = if enabled_sites == 0 {
+            (pal.slate, "仅本地保存".to_string())
+        } else if !self.global_auto_push {
+            (pal.amber, "自动推送已暂停".to_string())
+        } else if auto_sites == 0 {
+            (pal.cyan, "仅手动推送".to_string())
+        } else {
+            (pal.green, format!("自动推送 · {auto_sites} 站"))
+        };
+
+        ui.column().w_fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(46)
+                .px(14)
+                .gap(12)
+                .items_center()
+                .justify_between()
+                .bg_gradient(Gradient::linear(90.0, pal.cyan.alpha(0.10), t.surface))
+                .drag_window()
+                .children(|ui| {
+                    ui.row().gap(10).items_center().children(|ui| {
+                        if let Some(bmp) = logo {
+                            ui.image(bmp).size(24, 24);
+                        }
+                        ui.text("HamLogPost")
+                            .font_semibold()
+                            .letter_spacing(0.8)
+                            .text_color(t.foreground);
+                        ui.container(
+                            Style::row()
+                                .px(8)
+                                .py(2)
+                                .rounded(999.0)
+                                .bg(pal.cyan.alpha(pal.pill_bg_alpha))
+                                .border(1, pal.cyan.alpha(pal.pill_border_alpha)),
+                        )
+                        .children(|ui| {
+                            ui.text("日志驿站")
+                                .text_sm()
+                                .letter_spacing(1.0)
+                                .text_color(pal.cyan);
+                        });
+                        ui.container(Style::default().w(1).h(18).bg(t.border));
+                        title_bar_chip(ui, pal, listen_color, &listen_text);
+                        title_bar_chip(ui, pal, push_color, &push_text);
+                    });
+
+                    ui.row().gap(6).items_center().children(|ui| {
+                        utc_clock_badge(ui, pal);
+                        ui.container(Style::default().w(1).h(18).bg(t.border));
+                        if ui
+                            .button("最小化")
+                            .icon(IconName::Minus)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("最小化")
+                            .clicked()
+                        {
+                            ui.minimize_window();
+                        }
+                        let maximize_btn = if maximized {
+                            ui.button("还原")
+                                .icon(IconName::WindowRestore)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("还原窗口")
+                        } else {
+                            ui.button("最大化")
+                                .icon(IconName::WindowMaximize)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("最大化")
+                        };
+                        if maximize_btn.maximize_button().clicked() {
+                            ui.set_window_maximized(!maximized);
+                        }
+                        if ui
+                            .button("关闭")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(if has_tray {
+                                "关闭到系统托盘（后台继续接收并推送）"
+                            } else {
+                                "关闭"
+                            })
+                            .clicked()
+                        {
+                            ui.request_close();
+                        }
+                    });
+                });
+            ui.container(Style::default().w_fill().h(1).bg(t.border));
+        });
+    }
+
     fn render_sidebar(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
         let t = ui.theme();
         let pal = Palette::from_theme(t);
@@ -1058,29 +1269,90 @@ impl HamLogPostApp {
             .iter()
             .filter(|l| matches!(l.state, ListenerState::Listening { .. }))
             .count();
-        let receiving_any = snap
-            .listeners
-            .iter()
-            .any(|l| matches!(l.activity, ReceiveActivityState::Receiving { .. }));
         let failed_cnt = snap.failed_outbox.len();
         let configured_sites = self.configured_site_count();
+        let enabled_sites = self.enabled_site_count();
+        let station_call = if !self.qcs_station_callsign.trim().is_empty() {
+            self.qcs_station_callsign.trim().to_ascii_uppercase()
+        } else {
+            self.clublog_callsign.trim().to_ascii_uppercase()
+        };
+        let pending_total: usize = snap.plugin_summaries.iter().map(|s| s.pending_count).sum();
+        let last_sync = snap
+            .plugin_summaries
+            .iter()
+            .filter_map(|s| s.last_synced_at_ms)
+            .max();
+        let now = now_ms();
 
         ui.column().w(248).h_fill().p(18).gap(16).children(|ui| {
-            // 品牌 Logo 区（单行精简，避免折行）
-            ui.row().w_fill().gap(12).items_center().children(|ui| {
-                if let Some(bmp) = &self.logo {
-                    ui.image(bmp).size(42, 42);
+            // 顶部当前台站与同步摘要卡片，避免侧栏顶部空洞
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .rounded(t.radius)
+                    .bg(t.surface)
+                    .border(1, pal.cyan.alpha(0.22)),
+            )
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("当前台站").text_sm().letter_spacing(0.8).muted();
+                        ui.text(format_args!("{enabled_sites} 站启用"))
+                            .text_sm()
+                            .text_color(if enabled_sites > 0 {
+                                pal.green
+                            } else {
+                                pal.slate
+                            });
+                    });
+                if station_call.is_empty() {
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text("未配置").font_semibold().muted();
+                            if ui.button("去配置").ghost().small().clicked() {
+                                self.page = NavPage::Plugins;
+                            }
+                        });
+                } else {
+                    ui.text(&station_call)
+                        .font_semibold()
+                        .mono()
+                        .letter_spacing(1.0)
+                        .text_color(pal.cyan);
                 }
-                ui.column().gap(2).children(|ui| {
-                    ui.text("HamLogPost").font_semibold().letter_spacing(0.6);
-                    ui.text("日志驿站").text_sm().letter_spacing(1.2).muted();
-                });
+                ui.container(Style::default().w_fill().h(1).bg(t.border));
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(format_args!("待推 {pending_total}"))
+                            .text_sm()
+                            .text_color(if pending_total > 0 {
+                                pal.amber
+                            } else {
+                                pal.slate
+                            });
+                        ui.text(format_args!("失败 {failed_cnt}"))
+                            .text_sm()
+                            .text_color(if failed_cnt > 0 { pal.red } else { pal.slate });
+                    });
+                ui.text(match last_sync {
+                    Some(ts) => format!("上次同步：{}", fmt_relative_time(ts, now)),
+                    None => "尚未同步".to_string(),
+                })
+                .text_sm()
+                .muted();
             });
-
-            // 轻巧电台 RF 频谱信号条
-            draw_rf_spectrum_bar(ui, pal, receiving_any, snap.total_qso_count);
-
-            ui.container(Style::default().w_fill().h(1).bg(t.border));
 
             // 导航菜单
             ui.column().w_fill().gap(6).children(|ui| {
@@ -1091,6 +1363,12 @@ impl HamLogPostApp {
                 };
                 ui.sidebar_item(&mut self.page, NavPage::Dashboard, dash_label)
                     .icon(IconName::List);
+                ui.sidebar_item(
+                    &mut self.page,
+                    NavPage::Logs,
+                    format_args!("日志仓库 ({})", snap.total_qso_count),
+                )
+                .icon(IconName::Database);
                 ui.sidebar_item(
                     &mut self.page,
                     NavPage::Listeners,
@@ -1173,199 +1451,127 @@ impl HamLogPostApp {
         });
     }
 
-    /// 首页实时状态栏：RX 监听软件绿/青/黄/红状态灯 + 仅显示已配置站点的 TX 状态
+    /// 首页实时数据流：左侧 RX 来源 → 中间本软件 → 右侧推送站点，虚线流动 + 数据包图标
     fn render_home_status_bar(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
         let t = ui.theme();
         let pal = Palette::from_theme(t);
-        let qcs_configured = self.is_qcs_configured();
-        let qrz_configured = self.is_qrz_configured();
-        let clublog_configured = self.is_clublog_configured();
-        let wavelog_configured = self.is_wavelog_configured();
-        let webhook_configured = self.is_webhook_configured();
-        let any_site_configured = qcs_configured
-            || qrz_configured
-            || clublog_configured
-            || wavelog_configured
-            || webhook_configured;
         let now = now_ms();
+        let sources: Vec<FlowSource> = self
+            .port_inputs
+            .iter()
+            .map(|item| {
+                let status = snap.listeners.iter().find(|l| l.listener_id == item.id);
+                let (color, state, last_ms) = listener_visual(pal, now, status);
+                FlowSource {
+                    name: item.short_name.clone(),
+                    port: item.port_text.clone(),
+                    color,
+                    state,
+                    last_ms,
+                }
+            })
+            .collect();
+        let mut sites: Vec<FlowSite> = Vec::new();
+        push_flow_site(
+            &mut sites,
+            snap,
+            pal,
+            self.is_qcs_configured(),
+            self.qcs_mode,
+            if self.qcs_station_callsign.trim().is_empty() {
+                "QCS".to_string()
+            } else {
+                format!("QCS · {}", self.qcs_station_callsign.trim())
+            },
+            QCS_PLUGIN_ID,
+            self.global_auto_push,
+        );
+        push_flow_site(
+            &mut sites,
+            snap,
+            pal,
+            self.is_qrz_configured(),
+            self.qrz_mode,
+            "QRZ Logbook".to_string(),
+            QRZ_PLUGIN_ID,
+            self.global_auto_push,
+        );
+        push_flow_site(
+            &mut sites,
+            snap,
+            pal,
+            self.is_clublog_configured(),
+            self.clublog_mode,
+            "Club Log".to_string(),
+            CLUBLOG_PLUGIN_ID,
+            self.global_auto_push,
+        );
+        push_flow_site(
+            &mut sites,
+            snap,
+            pal,
+            self.is_wavelog_configured(),
+            self.wavelog_mode,
+            "Wavelog".to_string(),
+            WAVELOG_PLUGIN_ID,
+            self.global_auto_push,
+        );
+        push_flow_site(
+            &mut sites,
+            snap,
+            pal,
+            self.is_webhook_configured(),
+            self.webhook_mode,
+            "自定义 Webhook".to_string(),
+            WEBHOOK_PLUGIN_ID,
+            self.global_auto_push,
+        );
 
+        let rx_active = sources
+            .iter()
+            .any(|s| s.last_ms.is_some_and(|ms| now.saturating_sub(ms) < 1600));
+        let tx_active = sites
+            .iter()
+            .any(|s| s.last_sync.is_some_and(|ms| now.saturating_sub(ms) < 2200));
+        if rx_active || tx_active {
+            ui.request_repaint();
+        }
         let bar_style = Style::column()
             .w_fill()
             .p(16)
-            .gap(12)
+            .gap(10)
             .rounded(t.radius)
             .bg(t.surface)
             .border(1, pal.cyan.alpha(0.28));
-
         ui.container(bar_style).children(|ui| {
-            // 第一行：监听软件实时状态
             ui.row()
                 .w_fill()
                 .justify_between()
                 .items_center()
-                .gap(12)
                 .children(|ui| {
-                    ui.flow().gap(10).items_center().children(|ui| {
-                        ui.text("RX 监听状态")
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.text("实时数据流")
                             .text_sm()
                             .mono()
                             .font_semibold()
                             .letter_spacing(0.8)
                             .text_color(pal.cyan);
-                        for item in &self.port_inputs {
-                            let status = snap.listeners.iter().find(|l| l.listener_id == item.id);
-                            let (led_color, state_txt, pulse) = match status {
-                                Some(s) => match (&s.state, &s.activity) {
-                                    (
-                                        ListenerState::Listening { .. },
-                                        ReceiveActivityState::Receiving { last_packet_at_ms },
-                                    ) => {
-                                        let recent =
-                                            now.saturating_sub(*last_packet_at_ms) < 15_000;
-                                        (
-                                            pal.green,
-                                            if recent {
-                                                "刚收到数据"
-                                            } else {
-                                                "接收正常"
-                                            },
-                                            recent,
-                                        )
-                                    }
-                                    (
-                                        ListenerState::Listening { .. },
-                                        ReceiveActivityState::WaitingForData,
-                                    ) => (pal.cyan, "监听中", false),
-                                    (
-                                        ListenerState::Listening { .. },
-                                        ReceiveActivityState::DecodeWarning { .. },
-                                    ) => (pal.amber, "格式异常", false),
-                                    (ListenerState::PortInUse { .. }, _) => {
-                                        (pal.red, "端口被占用", false)
-                                    }
-                                    (ListenerState::BindFailed { .. }, _) => {
-                                        (pal.red, "绑定失败", false)
-                                    }
-                                    (ListenerState::Stopped, _) => (pal.slate, "未启用", false),
-                                },
-                                None => (pal.red, "未启动", false),
-                            };
-                            status_pill(
-                                ui,
-                                pal,
-                                led_color,
-                                &format!("{} :{}", item.short_name, item.port_text),
-                                state_txt,
-                                pulse,
-                            );
-                        }
-                    });
-
-                    if ui.button("端口设置").ghost().small().clicked() {
-                        self.page = NavPage::Listeners;
-                    }
-                });
-
-            ui.container(Style::default().w_fill().h(1).bg(t.border));
-
-            // 第二行：仅显示已配置的站点状态
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(12)
-                .children(|ui| {
-                    ui.flow().gap(10).items_center().children(|ui| {
-                        ui.text("TX 站点状态")
+                        ui.text("虚线流动表示正在接收或推送，图标代表数据包")
                             .text_sm()
-                            .mono()
-                            .font_semibold()
-                            .letter_spacing(0.8)
-                            .text_color(pal.amber);
-
-                        if !any_site_configured {
-                            ui.text("暂未连接日志网站（当前仅本地保存）")
-                                .text_sm()
-                                .letter_spacing(0.4)
-                                .muted();
-                        } else {
-                            if qcs_configured {
-                                let qcs_err = snap
-                                    .failed_outbox
-                                    .iter()
-                                    .any(|f| f.plugin_id == QCS_PLUGIN_ID);
-                                let (led, txt) = site_mode_led(
-                                    pal,
-                                    self.qcs_mode,
-                                    self.global_auto_push,
-                                    qcs_err,
-                                );
-                                let name = if self.qcs_station_callsign.trim().is_empty() {
-                                    "QCS".to_string()
-                                } else {
-                                    format!("QCS · {}", self.qcs_station_callsign.trim())
-                                };
-                                status_pill(ui, pal, led, &name, txt, false);
-                            }
-
-                            if qrz_configured {
-                                let err = snap
-                                    .failed_outbox
-                                    .iter()
-                                    .any(|f| f.plugin_id == QRZ_PLUGIN_ID);
-                                let (led, txt) =
-                                    site_mode_led(pal, self.qrz_mode, self.global_auto_push, err);
-                                status_pill(ui, pal, led, "QRZ Logbook", txt, false);
-                            }
-
-                            if clublog_configured {
-                                let err = snap
-                                    .failed_outbox
-                                    .iter()
-                                    .any(|f| f.plugin_id == CLUBLOG_PLUGIN_ID);
-                                let (led, txt) = site_mode_led(
-                                    pal,
-                                    self.clublog_mode,
-                                    self.global_auto_push,
-                                    err,
-                                );
-                                status_pill(ui, pal, led, "Club Log", txt, false);
-                            }
-
-                            if wavelog_configured {
-                                let err = snap
-                                    .failed_outbox
-                                    .iter()
-                                    .any(|f| f.plugin_id == WAVELOG_PLUGIN_ID);
-                                let (led, txt) = site_mode_led(
-                                    pal,
-                                    self.wavelog_mode,
-                                    self.global_auto_push,
-                                    err,
-                                );
-                                status_pill(ui, pal, led, "Wavelog", txt, false);
-                            }
-
-                            if webhook_configured {
-                                let wh_err = snap
-                                    .failed_outbox
-                                    .iter()
-                                    .any(|f| f.plugin_id == WEBHOOK_PLUGIN_ID);
-                                let (led, txt) = site_mode_led(
-                                    pal,
-                                    self.webhook_mode,
-                                    self.global_auto_push,
-                                    wh_err,
-                                );
-                                status_pill(ui, pal, led, "自定义 Webhook", txt, false);
-                            }
+                            .muted();
+                    });
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui.button("端口设置").ghost().small().clicked() {
+                            self.page = NavPage::Listeners;
+                        }
+                        if ui.button("管理站点").ghost().small().clicked() {
+                            self.page = NavPage::Plugins;
                         }
                     });
-
-                    if ui.button("管理站点").ghost().small().clicked() {
-                        self.page = NavPage::Plugins;
-                    }
                 });
+            ui.canvas(Sizing::FILL, 184).paint(move |p| {
+                draw_flow_diagram(p, pal, now, &sources, &sites);
+            });
         });
     }
 
@@ -1378,10 +1584,10 @@ impl HamLogPostApp {
             .iter()
             .filter(|l| matches!(l.state, ListenerState::Listening { .. }))
             .count();
-        let has_any_site = self.configured_site_count() > 0;
+        let has_any_site = self.enabled_site_count() > 0;
 
         ui.column().w_fill().gap(18).children(|ui| {
-            // 顶部标题 + 实时 UTC 时钟 + 主副操作按钮
+            // 顶部标题 + 主副操作按钮（UTC 时钟已统一放在标题栏）
             ui.row()
                 .w_fill()
                 .justify_between()
@@ -1389,47 +1595,13 @@ impl HamLogPostApp {
                 .gap(12)
                 .children(|ui| {
                     ui.column().gap(4).children(|ui| {
-                        ui.row().gap(12).items_center().children(|ui| {
-                            ui.heading("电台实时日志总览").letter_spacing(0.8);
-                            utc_clock_badge(ui, pal);
-                        });
+                        ui.heading("电台实时日志总览").letter_spacing(0.8);
                         ui.text("自动接收 N1MM / JTDX 通联记录，本地留存并同步到日志网站")
                             .text_sm()
                             .letter_spacing(0.45)
                             .muted();
                     });
 
-                    ui.row().gap(8).items_center().children(|ui| {
-                        if ui
-                            .button("导出 ADIF")
-                            .outline()
-                            .icon(IconName::Download)
-                            .clicked()
-                        {
-                            self.request_adif_export(ui, AdifExportOptions {
-                                include_extra_fields: self.adif_include_extra,
-                                ..Default::default()
-                            });
-                        }
-
-                        // 未配置站点时弱化“立即手动推送”按钮，点击引导去配置站点
-                        let push_btn = if has_any_site {
-                            ui.button("立即手动推送").primary().icon(IconName::Send)
-                        } else {
-                            ui.button("立即手动推送")
-                                .outline()
-                                .icon(IconName::Send)
-                                .tooltip("请先连接至少一个日志网站")
-                        };
-                        if push_btn.clicked() {
-                            if has_any_site {
-                                let _ = self.cmd_tx.send(BackendCmd::ManualPushPlugin(None));
-                            } else {
-                                self.page = NavPage::Plugins;
-                                ui.toast("请先配置并启用一个日志网站").primary();
-                            }
-                        }
-                    });
                 });
 
             // 首页实时状态栏（RX 监听灯 + 仅已配置站点 TX 灯）
@@ -1524,19 +1696,22 @@ impl HamLogPostApp {
                 });
             }
 
-            // 全局推送开关 + 波段分布
+            // 自动推送：标题行右侧总开关，下方为各站点独立开关
             ui.card().w_fill().p(16).gap(12).children(|ui| {
                 ui.row()
                     .w_fill()
                     .justify_between()
                     .items_center()
                     .children(|ui| {
-                        ui.column().gap(3).children(|ui| {
-                            ui.text("自动推送总开关").font_medium().letter_spacing(0.5);
-                            ui.text("关闭后只存本地日志，比赛结束后再一键手动补推")
-                                .text_sm()
-                                .letter_spacing(0.4)
-                                .muted();
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text("自动推送").font_medium().letter_spacing(0.5);
+                            ui.text(if self.global_auto_push {
+                                "已开启"
+                            } else {
+                                "已暂停 · 仅本地记录"
+                            })
+                            .text_sm()
+                            .muted();
                         });
                         let prev = self.global_auto_push;
                         ui.switch(&mut self.global_auto_push, "");
@@ -1546,6 +1721,82 @@ impl HamLogPostApp {
                                 .send(BackendCmd::SetGlobalAutoPush(self.global_auto_push));
                         }
                     });
+
+                // 各推送站点独立的自动推送开关（停用站点不显示）
+                let qcs_configured =
+                    self.is_qcs_configured() && self.qcs_mode != SitePushMode::Disabled;
+                let qrz_configured =
+                    self.is_qrz_configured() && self.qrz_mode != SitePushMode::Disabled;
+                let clublog_configured =
+                    self.is_clublog_configured() && self.clublog_mode != SitePushMode::Disabled;
+                let wavelog_configured =
+                    self.is_wavelog_configured() && self.wavelog_mode != SitePushMode::Disabled;
+                let webhook_configured =
+                    self.is_webhook_configured() && self.webhook_mode != SitePushMode::Disabled;
+                ui.container(Style::default().w_fill().h(1).bg(t.border));
+                if qcs_configured
+                    || qrz_configured
+                    || clublog_configured
+                    || wavelog_configured
+                    || webhook_configured
+                {
+                    ui.flow().gap(10).items_center().children(|ui| {
+                        site_auto_push_chip(
+                            ui,
+                            pal,
+                            &self.cmd_tx,
+                            QCS_PLUGIN_ID,
+                            "QCS",
+                            qcs_configured,
+                            &mut self.qcs_mode,
+                            self.global_auto_push,
+                        );
+                        site_auto_push_chip(
+                            ui,
+                            pal,
+                            &self.cmd_tx,
+                            QRZ_PLUGIN_ID,
+                            "QRZ Logbook",
+                            qrz_configured,
+                            &mut self.qrz_mode,
+                            self.global_auto_push,
+                        );
+                        site_auto_push_chip(
+                            ui,
+                            pal,
+                            &self.cmd_tx,
+                            CLUBLOG_PLUGIN_ID,
+                            "Club Log",
+                            clublog_configured,
+                            &mut self.clublog_mode,
+                            self.global_auto_push,
+                        );
+                        site_auto_push_chip(
+                            ui,
+                            pal,
+                            &self.cmd_tx,
+                            WAVELOG_PLUGIN_ID,
+                            "Wavelog",
+                            wavelog_configured,
+                            &mut self.wavelog_mode,
+                            self.global_auto_push,
+                        );
+                        site_auto_push_chip(
+                            ui,
+                            pal,
+                            &self.cmd_tx,
+                            WEBHOOK_PLUGIN_ID,
+                            "自定义 Webhook",
+                            webhook_configured,
+                            &mut self.webhook_mode,
+                            self.global_auto_push,
+                        );
+                    });
+                } else {
+                    ui.text("未配置站点")
+                        .text_sm()
+                        .muted();
+                }
 
                 if !snap.band_mode_stats.is_empty() {
                     ui.container(Style::default().w_fill().h(1).bg(t.border));
@@ -1567,7 +1818,7 @@ impl HamLogPostApp {
                 }
             });
 
-            // 实时通联日志流（支持全库搜索 + 分页翻页 + 单条详情弹窗）
+            // 本次运行接收的通联日志（全库查询请前往“日志仓库”）
             ui.card().w_fill().p(18).gap(12).children(|ui| {
                 ui.row()
                     .w_fill()
@@ -1575,36 +1826,29 @@ impl HamLogPostApp {
                     .items_center()
                     .gap(12)
                     .children(|ui| {
-                        ui.text("通联日志记录").font_medium().letter_spacing(0.5);
-                        if snap.total_qso_count > 0 {
-                            ui.row().gap(8).items_center().children(|ui| {
-                                if ui
-                                    .text_input(&mut self.qso_search_query)
-                                    .placeholder("全库搜索呼号 / 波段 / 模式 / 比赛...")
-                                    .w(280)
-                                    .changed()
-                                {
-                                    let _ = self.cmd_tx.send(BackendCmd::QueryQsos {
-                                        query: self.qso_search_query.clone(),
-                                        page: 0,
-                                    });
-                                }
-                                if !self.qso_search_query.is_empty()
-                                    && ui.button("清空").ghost().small().clicked()
-                                {
-                                    self.qso_search_query.clear();
-                                    let _ = self.cmd_tx.send(BackendCmd::QueryQsos {
-                                        query: String::new(),
-                                        page: 0,
-                                    });
-                                }
-                            });
-                        } else {
+                        ui.row().gap(10).items_center().children(|ui| {
+                            ui.text("本次运行日志").font_medium().letter_spacing(0.5);
+                            ui.text(format_args!(
+                                "本次接收 {} 条 · 本地共 {} 条",
+                                snap.session_qso_total, snap.total_qso_count
+                            ))
+                            .text_sm()
+                            .muted();
+                        });
+                        ui.row().gap(8).items_center().children(|ui| {
                             ui.text("UTC 时间 · 呼号 · 波段 · 模式 · 来源")
                                 .text_sm()
-                                .letter_spacing(0.5)
                                 .muted();
-                        }
+                            if ui
+                                .button("日志仓库")
+                                .outline()
+                                .small()
+                                .icon(IconName::Database)
+                                .clicked()
+                            {
+                                self.page = NavPage::Logs;
+                            }
+                        });
                     });
                 ui.container(Style::default().w_fill().h(1).bg(t.border));
 
@@ -1673,108 +1917,23 @@ impl HamLogPostApp {
                             .letter_spacing(0.4)
                             .muted();
                     });
-                } else if snap.recent_qsos.is_empty() {
-                    ui.column().w_fill().py(20).items_center().children(|ui| {
-                        ui.text("没有找到匹配的通联记录").text_sm().muted();
+                } else if snap.session_qsos.is_empty() {
+                    ui.column().w_fill().py(22).items_center().gap(8).children(|ui| {
+                        ui.text("本次运行尚未接收到新通联").text_sm().muted();
+                        if ui.button("查看日志仓库").outline().small().clicked() {
+                            self.page = NavPage::Logs;
+                        }
                     });
                 } else {
-                    for (idx, q) in snap.recent_qsos.iter().enumerate() {
-                        if idx > 0 {
-                            ui.container(
-                                Style::default().w_fill().h(1).bg(t.border.alpha(0.45)),
-                            );
-                        }
-                        ui.row()
-                            .w_fill()
-                            .justify_between()
-                            .items_center()
-                            .py(7)
-                            .children(|ui| {
-                                ui.row().gap(16).items_center().children(|ui| {
-                                    ui.text(&q.utc)
-                                        .text_sm()
-                                        .mono()
-                                        .letter_spacing(0.7)
-                                        .tabular_nums(true)
-                                        .muted();
-                                    ui.text(&q.callsign)
-                                        .font_semibold()
-                                        .mono()
-                                        .letter_spacing(1.1)
-                                        .text_color(pal.amber);
-                                    ui.badge(&q.band);
-                                    ui.badge(&q.mode);
-                                });
-                                ui.row().gap(10).items_center().children(|ui| {
-                                    if q.failed_sites > 0 {
-                                        ui.text(format_args!("{} 站失败", q.failed_sites))
-                                            .text_sm()
-                                            .text_color(pal.red);
-                                    } else if q.synced_sites > 0 {
-                                        ui.text(format_args!("已推 {} 站", q.synced_sites))
-                                            .text_sm()
-                                            .text_color(pal.green);
-                                    }
-                                    ui.text(&q.source_app)
-                                        .text_sm()
-                                        .mono()
-                                        .letter_spacing(0.5)
-                                        .muted();
-                                    if ui.button("详情").ghost().small().clicked() {
-                                        let _ = self.cmd_tx.send(BackendCmd::LoadQsoDetail(q.id));
-                                        ui.open_dialog(DLG_QSO_DETAIL);
-                                    }
-                                });
-                            });
-                    }
-
-                    // 全库分页栏（多于一页或搜索命中时展示）
-                    let total_pages = snap.qso_page_total.div_ceil(QSO_PAGE_SIZE).max(1);
-                    if snap.qso_page_total > QSO_PAGE_SIZE || !self.qso_search_query.trim().is_empty()
-                    {
-                        ui.container(Style::default().w_fill().h(1).bg(t.border));
-                        ui.row()
-                            .w_fill()
-                            .justify_between()
-                            .items_center()
-                            .pt(4)
-                            .children(|ui| {
-                                ui.text(format_args!(
-                                    "共 {} 条匹配 · 第 {} / {} 页",
-                                    snap.qso_page_total,
-                                    snap.qso_page + 1,
-                                    total_pages
-                                ))
-                                .text_sm()
-                                .tabular_nums(true)
-                                .muted();
-                                ui.row().gap(8).children(|ui| {
-                                    if ui
-                                        .button("上一页")
-                                        .outline()
-                                        .small()
-                                        .disabled(snap.qso_page == 0)
-                                        .clicked()
-                                    {
-                                        let _ = self.cmd_tx.send(BackendCmd::QueryQsos {
-                                            query: self.qso_search_query.clone(),
-                                            page: snap.qso_page.saturating_sub(1),
-                                        });
-                                    }
-                                    if ui
-                                        .button("下一页")
-                                        .outline()
-                                        .small()
-                                        .disabled(snap.qso_page + 1 >= total_pages)
-                                        .clicked()
-                                    {
-                                        let _ = self.cmd_tx.send(BackendCmd::QueryQsos {
-                                            query: self.qso_search_query.clone(),
-                                            page: snap.qso_page + 1,
-                                        });
-                                    }
-                                });
-                            });
+                    render_qso_rows(ui, pal, &snap.session_qsos, &self.cmd_tx);
+                    if snap.session_qso_total > snap.session_qsos.len() {
+                        ui.text(format_args!(
+                            "仅显示最近 {} 条，本次运行共 {} 条，前往日志仓库查看全部",
+                            snap.session_qsos.len(),
+                            snap.session_qso_total
+                        ))
+                        .text_sm()
+                        .muted();
                     }
                 }
             });
@@ -1907,6 +2066,283 @@ impl HamLogPostApp {
                     });
                 });
             });
+    }
+
+    /// 日志仓库：全库日志查询页，支持关键词 / 波段 / 模式 / 来源 / 日期 / 未同步筛选与分页
+    fn render_warehouse(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
+        let t = ui.theme();
+        let pal = Palette::from_theme(t);
+        let mut requery = false;
+        let mut target_page = snap.warehouse_page;
+
+        ui.column().w_fill().gap(18).children(|ui| {
+            ui.row()
+                .w_fill()
+                .justify_between()
+                .items_center()
+                .gap(12)
+                .children(|ui| {
+                    ui.column().gap(4).children(|ui| {
+                        ui.heading("日志仓库").letter_spacing(0.8);
+                        ui.text("查询本地数据库保存的全部通联日志，支持关键词、波段、模式、来源、日期与同步状态筛选")
+                            .text_sm()
+                            .letter_spacing(0.4)
+                            .muted();
+                    });
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.badge(format_args!("匹配 {} 条", snap.warehouse_total));
+                        if ui
+                            .button("导出ADIF")
+                            .primary()
+                            .small()
+                            .icon(IconName::Download)
+                            .tooltip("按当前筛选条件导出 ADIF 文件")
+                            .clicked()
+                        {
+                            let opt = |v: &str| {
+                                let t = v.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
+                            };
+                            let options = AdifExportOptions {
+                                date_from: opt(&self.logs_date_from),
+                                date_to: opt(&self.logs_date_to),
+                                source_app: opt(&self.logs_source),
+                                band: opt(&self.logs_band),
+                                mode: opt(&self.logs_mode),
+                                query: opt(&self.logs_query),
+                                only_unsynced: self.logs_only_unsynced,
+                                include_extra_fields: self.adif_include_extra,
+                                ..Default::default()
+                            };
+                            self.request_adif_export(ui, options);
+                        }
+                        if ui.button("重置筛选").outline().small().clicked() {
+                            self.logs_query.clear();
+                            self.logs_band.clear();
+                            self.logs_mode.clear();
+                            self.logs_source.clear();
+                            self.logs_date_from.clear();
+                            self.logs_date_to.clear();
+                            self.logs_only_unsynced = false;
+                            requery = true;
+                            target_page = 0;
+                        }
+                    });
+                });
+
+            // 筛选卡片
+            ui.card().w_fill().p(16).gap(12).children(|ui| {
+                ui.row().w_fill().gap(10).items_end().children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("搜索").text_sm().muted();
+                        if ui
+                            .text_input(&mut self.logs_query)
+                            .placeholder("呼号 / 网格 / 比赛 / 备注 / 波段 / 模式...")
+                            .w_fill()
+                            .changed()
+                        {
+                            requery = true;
+                            target_page = 0;
+                        }
+                    });
+                    let mut band_opts: Vec<(String, String)> =
+                        vec![(String::new(), "全部波段".to_string())];
+                    band_opts.extend(
+                        snap.warehouse_bands
+                            .iter()
+                            .map(|b| (b.clone(), b.clone())),
+                    );
+                    ui.column().w(130).gap(4).children(|ui| {
+                        ui.text("波段").text_sm().muted();
+                        if ui
+                            .select(&mut self.logs_band, &band_opts)
+                            .w_fill()
+                            .changed()
+                        {
+                            requery = true;
+                            target_page = 0;
+                        }
+                    });
+                    let mut mode_opts: Vec<(String, String)> =
+                        vec![(String::new(), "全部模式".to_string())];
+                    mode_opts.extend(
+                        snap.warehouse_modes
+                            .iter()
+                            .map(|m| (m.clone(), m.clone())),
+                    );
+                    ui.column().w(130).gap(4).children(|ui| {
+                        ui.text("模式").text_sm().muted();
+                        if ui
+                            .select(&mut self.logs_mode, &mode_opts)
+                            .w_fill()
+                            .changed()
+                        {
+                            requery = true;
+                            target_page = 0;
+                        }
+                    });
+                    let source_opts: [(String, &str); 4] = [
+                        (String::new(), "全部来源"),
+                        ("n1mm".into(), "N1MM+"),
+                        ("jtdx".into(), "JTDX/WSJT-X"),
+                        ("adif_udp".into(), "ADIF UDP"),
+                    ];
+                    ui.column().w(150).gap(4).children(|ui| {
+                        ui.text("来源").text_sm().muted();
+                        if ui
+                            .select(&mut self.logs_source, &source_opts)
+                            .w_fill()
+                            .changed()
+                        {
+                            requery = true;
+                            target_page = 0;
+                        }
+                    });
+                });
+
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text("日期范围").text_sm().muted();
+                    if ui
+                        .text_input(&mut self.logs_date_from)
+                        .placeholder("起始 YYYYMMDD")
+                        .w(140)
+                        .changed()
+                    {
+                        requery = true;
+                        target_page = 0;
+                    }
+                    ui.text("至").text_sm().muted();
+                    if ui
+                        .text_input(&mut self.logs_date_to)
+                        .placeholder("结束 YYYYMMDD")
+                        .w(140)
+                        .changed()
+                    {
+                        requery = true;
+                        target_page = 0;
+                    }
+                    let prev = self.logs_only_unsynced;
+                    if ui.switch(&mut self.logs_only_unsynced, "仅未同步").changed()
+                        && self.logs_only_unsynced != prev
+                    {
+                        requery = true;
+                        target_page = 0;
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("刷新")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        requery = true;
+                    }
+                });
+            });
+
+            // 结果列表卡片
+            ui.card().w_fill().p(18).gap(12).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("通联记录").font_medium().letter_spacing(0.5);
+                        ui.text("UTC 时间 · 呼号 · 波段 · 模式 · 来源")
+                            .text_sm()
+                            .muted();
+                    });
+                ui.container(Style::default().w_fill().h(1).bg(t.border));
+
+                if snap.warehouse_qsos.is_empty() {
+                    ui.column().w_fill().py(30).items_center().children(|ui| {
+                        ui.text(if snap.total_qso_count == 0 {
+                            "本地数据库暂无通联日志"
+                        } else {
+                            "没有符合筛选条件的通联记录"
+                        })
+                        .text_sm()
+                        .muted();
+                    });
+                } else {
+                    render_qso_rows(ui, pal, &snap.warehouse_qsos, &self.cmd_tx);
+                }
+
+                if snap.warehouse_total > 0 {
+                    let total_pages = snap.warehouse_total.div_ceil(QSO_PAGE_SIZE).max(1);
+                    ui.container(Style::default().w_fill().h(1).bg(t.border));
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .pt(2)
+                        .children(|ui| {
+                            ui.text(format_args!(
+                                "共 {} 条 · 第 {} / {} 页",
+                                snap.warehouse_total,
+                                snap.warehouse_page + 1,
+                                total_pages
+                            ))
+                            .text_sm()
+                            .tabular_nums(true)
+                            .muted();
+                            ui.row().gap(8).children(|ui| {
+                                if ui
+                                    .button("上一页")
+                                    .outline()
+                                    .small()
+                                    .disabled(snap.warehouse_page == 0)
+                                    .clicked()
+                                {
+                                    let filter = self.current_warehouse_filter();
+                                    let _ = self.cmd_tx.send(BackendCmd::QueryWarehouse {
+                                        filter,
+                                        page: snap.warehouse_page.saturating_sub(1),
+                                    });
+                                }
+                                if ui
+                                    .button("下一页")
+                                    .outline()
+                                    .small()
+                                    .disabled(snap.warehouse_page + 1 >= total_pages)
+                                    .clicked()
+                                {
+                                    let filter = self.current_warehouse_filter();
+                                    let _ = self.cmd_tx.send(BackendCmd::QueryWarehouse {
+                                        filter,
+                                        page: snap.warehouse_page + 1,
+                                    });
+                                }
+                            });
+                        });
+                }
+            });
+        });
+
+        if requery {
+            let filter = self.current_warehouse_filter();
+            let _ = self.cmd_tx.send(BackendCmd::QueryWarehouse {
+                filter,
+                page: target_page,
+            });
+        }
+    }
+
+    fn current_warehouse_filter(&self) -> WarehouseFilter {
+        WarehouseFilter {
+            query: self.logs_query.clone(),
+            band: self.logs_band.clone(),
+            mode: self.logs_mode.clone(),
+            source_app: self.logs_source.clone(),
+            date_from: self.logs_date_from.clone(),
+            date_to: self.logs_date_to.clone(),
+            only_unsynced: self.logs_only_unsynced,
+        }
     }
 
     fn render_listeners(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
@@ -3520,6 +3956,7 @@ impl HamLogPostApp {
                         contest_name: Some(self.adif_contest_name.clone()),
                         only_unsynced: self.adif_only_unsynced,
                         include_extra_fields: self.adif_include_extra,
+                        ..Default::default()
                     };
                     self.request_adif_export(ui, options);
                 }
@@ -3800,64 +4237,597 @@ fn draw_led(ui: &mut Ui<'_>, color: Color, size: f32, pulse: bool) {
     });
 }
 
-/// 状态栏药丸标签（LED 灯 + 名称 + 状态文本）
-fn status_pill(
+/// 通联日志行列表（首页本次运行日志与日志仓库共用）
+fn render_qso_rows(
     ui: &mut Ui<'_>,
     pal: Palette,
-    led_color: Color,
-    label: &str,
-    state_txt: &str,
-    pulse: bool,
+    qsos: &[UiQsoItem],
+    cmd_tx: &mpsc::UnboundedSender<BackendCmd>,
 ) {
     let t = ui.theme();
+    for (idx, q) in qsos.iter().enumerate() {
+        if idx > 0 {
+            ui.container(Style::default().w_fill().h(1).bg(t.border.alpha(0.45)));
+        }
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .py(7)
+            .children(|ui| {
+                ui.row().gap(16).items_center().children(|ui| {
+                    ui.text(&q.utc)
+                        .text_sm()
+                        .mono()
+                        .letter_spacing(0.7)
+                        .tabular_nums(true)
+                        .muted();
+                    ui.text(&q.callsign)
+                        .font_semibold()
+                        .mono()
+                        .letter_spacing(1.1)
+                        .text_color(pal.amber);
+                    ui.badge(&q.band);
+                    ui.badge(&q.mode);
+                });
+                ui.row().gap(10).items_center().children(|ui| {
+                    if q.failed_sites > 0 {
+                        ui.text(format_args!("{} 站失败", q.failed_sites))
+                            .text_sm()
+                            .text_color(pal.red);
+                    } else if q.synced_sites > 0 {
+                        ui.text(format_args!("已推 {} 站", q.synced_sites))
+                            .text_sm()
+                            .text_color(pal.green);
+                    }
+                    ui.text(&q.source_app)
+                        .text_sm()
+                        .mono()
+                        .letter_spacing(0.5)
+                        .muted();
+                    if ui.button("详情").ghost().small().clicked() {
+                        let _ = cmd_tx.send(BackendCmd::LoadQsoDetail(q.id));
+                        ui.open_dialog(DLG_QSO_DETAIL);
+                    }
+                });
+            });
+    }
+}
+
+#[derive(Clone)]
+struct FlowSource {
+    name: String,
+    port: String,
+    color: Color,
+    state: &'static str,
+    last_ms: Option<i64>,
+}
+
+#[derive(Clone)]
+struct FlowSite {
+    name: String,
+    color: Color,
+    last_sync: Option<i64>,
+}
+
+fn listener_visual(
+    pal: Palette,
+    now: i64,
+    status: Option<&ListenerStatusSnapshot>,
+) -> (Color, &'static str, Option<i64>) {
+    match status {
+        Some(s) => match (&s.state, &s.activity) {
+            (
+                ListenerState::Listening { .. },
+                ReceiveActivityState::Receiving { last_packet_at_ms },
+            ) => {
+                let recent = now.saturating_sub(*last_packet_at_ms) < 15_000;
+                (
+                    pal.green,
+                    if recent { "接收" } else { "正常" },
+                    Some(*last_packet_at_ms),
+                )
+            }
+            (ListenerState::Listening { .. }, ReceiveActivityState::WaitingForData) => {
+                (pal.cyan, "监听", None)
+            }
+            (ListenerState::Listening { .. }, ReceiveActivityState::DecodeWarning { .. }) => {
+                (pal.amber, "异常", None)
+            }
+            (ListenerState::PortInUse { .. }, _) => (pal.red, "占用", None),
+            (ListenerState::BindFailed { .. }, _) => (pal.red, "失败", None),
+            (ListenerState::Stopped, _) => (pal.slate, "停用", None),
+        },
+        None => (pal.red, "未启动", None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_flow_site(
+    sites: &mut Vec<FlowSite>,
+    snap: &AppSnapshot,
+    pal: Palette,
+    configured: bool,
+    mode: SitePushMode,
+    name: String,
+    plugin_id: &str,
+    global_auto: bool,
+) {
+    if !configured || mode == SitePushMode::Disabled {
+        return;
+    }
+    let has_err = snap.failed_outbox.iter().any(|f| f.plugin_id == plugin_id);
+    let (color, _) = site_mode_led(pal, mode, global_auto, has_err);
+    let last_sync = snap
+        .plugin_summaries
+        .iter()
+        .find(|s| s.plugin_id == plugin_id)
+        .and_then(|s| s.last_synced_at_ms);
+    sites.push(FlowSite {
+        name,
+        color,
+        last_sync,
+    });
+}
+
+fn draw_flow_diagram(
+    p: &mut Painter<'_>,
+    pal: Palette,
+    now: i64,
+    sources: &[FlowSource],
+    sites: &[FlowSite],
+) {
+    let (w, h) = p.size();
+    let surface = p.theme().surface;
+    let border = p.theme().border;
+    let fg = p.theme().foreground;
+    let muted_fg = p.theme().muted_foreground;
+    let font_sm = Font::ui(11.0);
+    let font_bold = Font::ui(12.0).bold();
+    let font_title = Font::ui(15.0).bold();
+    let font_tiny = Font::ui(10.5);
+
+    let left_w = (w * 0.25).clamp(104.0, 156.0);
+    let right_w = (w * 0.28).clamp(118.0, 200.0);
+    let center_w = 152.0_f32.min(w * 0.26);
+    let center_h = 96.0;
+    let center_x = (w - center_w) / 2.0;
+    let center_y = (h - center_h) / 2.0;
+
+    let src_h = 36.0;
+    let src_gap = 8.0;
+    let src_total = sources.len() as f32 * src_h + sources.len().saturating_sub(1) as f32 * src_gap;
+    let src_top = ((h - src_total) / 2.0).max(0.0);
+    let src_x = 2.0;
+
+    let site_h = 30.0;
+    let site_gap = 6.0;
+    let site_total = sites.len() as f32 * site_h + sites.len().saturating_sub(1) as f32 * site_gap;
+    let site_top = ((h - site_total) / 2.0).max(0.0);
+    let site_x = w - right_w - 2.0;
+
+    let src_rect =
+        |i: usize| Rect::new(src_x, src_top + i as f32 * (src_h + src_gap), left_w, src_h);
+    let site_rect = |i: usize| {
+        Rect::new(
+            site_x,
+            site_top + i as f32 * (site_h + site_gap),
+            right_w,
+            site_h,
+        )
+    };
+
+    // 连线：来源 → 中间
+    for (i, src) in sources.iter().enumerate() {
+        let rect = src_rect(i);
+        let from = (rect.right(), rect.y + rect.h / 2.0);
+        let to = (center_x, center_y + center_h / 2.0);
+        let pts = bezier_points(from, (from.0 + 42.0, from.1), (to.0 - 42.0, to.1), to, 24);
+        let active = src.last_ms.is_some_and(|ms| now.saturating_sub(ms) < 1600);
+        let base = if active {
+            src.color.alpha(0.35)
+        } else {
+            border
+        };
+        draw_dashed_polyline(p, &pts, base, 1.4, 5.0, 5.0, 0.0);
+        if active {
+            let offset = ((now % 900) as f32 / 900.0) * 10.0;
+            draw_dashed_polyline(p, &pts, src.color.alpha(0.95), 1.8, 6.0, 4.0, offset);
+            let elapsed = now.saturating_sub(src.last_ms.unwrap_or(now)) as f32;
+            let t = (elapsed % 900.0) / 900.0;
+            let at = point_at(&pts, t);
+            draw_packet(p, at, src.color, IconName::Send);
+        }
+    }
+
+    // 连线：中间 → 站点
+    for (i, site) in sites.iter().enumerate() {
+        let rect = site_rect(i);
+        let from = (center_x + center_w, center_y + center_h / 2.0);
+        let to = (rect.x, rect.y + rect.h / 2.0);
+        let pts = bezier_points(from, (from.0 + 42.0, from.1), (to.0 - 42.0, to.1), to, 24);
+        let active = site
+            .last_sync
+            .is_some_and(|ms| now.saturating_sub(ms) < 2200);
+        let base = if active {
+            site.color.alpha(0.35)
+        } else {
+            border
+        };
+        draw_dashed_polyline(p, &pts, base, 1.4, 5.0, 5.0, 0.0);
+        if active {
+            let offset = ((now % 900) as f32 / 900.0) * 10.0;
+            draw_dashed_polyline(p, &pts, site.color.alpha(0.95), 1.8, 6.0, 4.0, offset);
+            let elapsed = now.saturating_sub(site.last_sync.unwrap_or(now)) as f32;
+            // 同时推送时 3 个数据包错峰前进
+            for k in 0..3 {
+                let t = elapsed / 1200.0 - k as f32 * 0.16;
+                if (0.0..=1.0).contains(&t) {
+                    let at = point_at(&pts, t);
+                    draw_packet(p, at, site.color, IconName::Send);
+                }
+            }
+        }
+    }
+
+    // 左侧 RX 来源节点
+    for (i, src) in sources.iter().enumerate() {
+        let rect = src_rect(i);
+        p.rounded(rect, 9.0, border);
+        p.rounded(
+            Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0),
+            8.0,
+            surface,
+        );
+        p.rounded(
+            Rect::new(rect.x + 10.5, rect.y + rect.h / 2.0 - 4.5, 9.0, 9.0),
+            4.5,
+            src.color,
+        );
+        p.text(font_bold, (rect.x + 26.0, rect.y + 5.0), &src.name, fg);
+        p.text(
+            font_tiny,
+            (rect.x + 26.0, rect.y + 20.0),
+            format!(":{} · {}", src.port, src.state),
+            muted_fg,
+        );
+    }
+
+    // 中间本软件节点（Logo + 名称）
+    let center = Rect::new(center_x, center_y, center_w, center_h);
+    p.rounded(center, 12.0, pal.cyan.alpha(0.65));
+    p.rounded(
+        Rect::new(
+            center.x + 1.5,
+            center.y + 1.5,
+            center.w - 3.0,
+            center.h - 3.0,
+        ),
+        10.5,
+        surface,
+    );
+    let badge = Rect::new(center_x + center_w / 2.0 - 17.0, center_y + 9.0, 34.0, 34.0);
+    draw_logo_mark(p, badge, pal);
+    let title = "HamLogPost";
+    let tw = p.measure(font_title, title);
+    p.text(
+        font_title,
+        (center_x + (center_w - tw) / 2.0, center_y + 47.0),
+        title,
+        fg,
+    );
+    let sub = "日志驿站";
+    let sw = p.measure(font_sm, sub);
+    p.text(
+        font_sm,
+        (center_x + (center_w - sw) / 2.0, center_y + 67.0),
+        sub,
+        muted_fg,
+    );
+
+    // 右侧推送站点节点
+    if sites.is_empty() {
+        let text = "未启用推送站点";
+        let tw = p.measure(font_sm, text);
+        p.text(
+            font_sm,
+            (
+                site_x + (right_w - tw) / 2.0,
+                center_y + center_h / 2.0 - 6.0,
+            ),
+            text,
+            muted_fg,
+        );
+    } else {
+        for (i, site) in sites.iter().enumerate() {
+            let rect = site_rect(i);
+            p.rounded(rect, 8.0, border);
+            p.rounded(
+                Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0),
+                7.0,
+                surface,
+            );
+            p.rounded(
+                Rect::new(rect.x + 10.0, rect.y + rect.h / 2.0 - 4.0, 8.0, 8.0),
+                4.0,
+                site.color,
+            );
+            let name = if site.name.chars().count() > 15 {
+                let mut short: String = site.name.chars().take(14).collect();
+                short.push('…');
+                short
+            } else {
+                site.name.clone()
+            };
+            p.text(
+                font_bold,
+                (rect.x + 24.0, rect.y + (rect.h - 15.0) / 2.0),
+                name,
+                fg,
+            );
+        }
+    }
+}
+
+fn draw_logo_mark(p: &mut Painter<'_>, rect: Rect, pal: Palette) {
+    // 近似 logo.svg：深色圆角徽章 + 青色边框 + 天线塔与信号弧
+    let bg = Color::hex(0x0B1324);
+    p.rounded(rect, 9.0, pal.cyan.alpha(0.75));
+    p.rounded(
+        Rect::new(rect.x + 1.5, rect.y + 1.5, rect.w - 3.0, rect.h - 3.0),
+        7.5,
+        bg,
+    );
+    let cx = rect.x + rect.w / 2.0;
+    let cy = rect.y + rect.h * 0.40;
+    // 外层信号弧（左右对称的圆弧近似）
+    p.circle((cx, cy), rect.w * 0.34, 1.6, pal.cyan.alpha(0.35));
+    p.circle((cx, cy), rect.w * 0.22, 1.6, pal.cyan.alpha(0.85));
+    // 发射点
+    p.rounded(Rect::new(cx - 3.6, cy - 3.6, 7.2, 7.2), 3.6, pal.cyan);
+    p.rounded(
+        Rect::new(cx - 1.4, cy - 1.4, 2.8, 2.8),
+        1.4,
+        Color::hex(0xECFEFF),
+    );
+    // 天线塔
+    let tower = Color::hex(0xE2E8F0);
+    let top = (cx, cy + 4.0);
+    let bottom_y = rect.y + rect.h * 0.72;
+    p.line(top, (cx, bottom_y), 1.8, tower);
+    p.line((cx, cy + 7.0), (cx - 4.5, bottom_y), 1.4, tower);
+    p.line((cx, cy + 7.0), (cx + 4.5, bottom_y), 1.4, tower);
+    p.line(
+        (cx - 2.6, bottom_y - 3.0),
+        (cx + 2.6, bottom_y - 3.0),
+        1.3,
+        tower,
+    );
+    // 底部数据脉冲条
+    let bar_y = rect.y + rect.h * 0.84;
+    let bar_h = (rect.h * 0.07).max(2.0);
+    p.rounded(
+        Rect::new(rect.x + rect.w * 0.22, bar_y, rect.w * 0.14, bar_h),
+        bar_h / 2.0,
+        pal.cyan,
+    );
+    p.rounded(
+        Rect::new(rect.x + rect.w * 0.40, bar_y, rect.w * 0.20, bar_h),
+        bar_h / 2.0,
+        Color::hex(0x10B981),
+    );
+    p.rounded(
+        Rect::new(rect.x + rect.w * 0.64, bar_y, rect.w * 0.14, bar_h),
+        bar_h / 2.0,
+        Color::hex(0x10B981),
+    );
+}
+
+fn bezier_points(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+    steps: usize,
+) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let mt = 1.0 - t;
+        let x = mt * mt * mt * p0.0
+            + 3.0 * mt * mt * t * c1.0
+            + 3.0 * mt * t * t * c2.0
+            + t * t * t * p3.0;
+        let y = mt * mt * mt * p0.1
+            + 3.0 * mt * mt * t * c1.1
+            + 3.0 * mt * t * t * c2.1
+            + t * t * t * p3.1;
+        pts.push((x, y));
+    }
+    pts
+}
+
+fn point_at(pts: &[(f32, f32)], t: f32) -> (f32, f32) {
+    if pts.is_empty() {
+        return (0.0, 0.0);
+    }
+    let t = t.clamp(0.0, 1.0);
+    let idx = t * (pts.len() - 1) as f32;
+    let lo = idx.floor() as usize;
+    let hi = (lo + 1).min(pts.len() - 1);
+    let f = idx - lo as f32;
+    let a = pts[lo];
+    let b = pts[hi];
+    (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_polyline(
+    p: &mut Painter<'_>,
+    pts: &[(f32, f32)],
+    color: Color,
+    width: f32,
+    dash: f32,
+    gap: f32,
+    offset: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let period = (dash + gap).max(0.5);
+    let mut dist = 0.0;
+    for seg in pts.windows(2) {
+        let (a, b) = (seg[0], seg[1]);
+        let seg_len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if seg_len <= 0.0001 {
+            continue;
+        }
+        let mut pos = 0.0;
+        while pos < seg_len {
+            let m = (dist + pos + offset).rem_euclid(period);
+            if m < dash {
+                let remaining = (dash - m).min(seg_len - pos).max(0.5);
+                let t0 = pos / seg_len;
+                let t1 = (pos + remaining) / seg_len;
+                p.line(
+                    (a.0 + (b.0 - a.0) * t0, a.1 + (b.1 - a.1) * t0),
+                    (a.0 + (b.0 - a.0) * t1, a.1 + (b.1 - a.1) * t1),
+                    width,
+                    color,
+                );
+                pos += remaining;
+            } else {
+                pos += ((period - m).min(seg_len - pos)).max(0.5);
+            }
+        }
+        dist += seg_len;
+    }
+}
+
+fn draw_packet(p: &mut Painter<'_>, at: (f32, f32), color: Color, icon: IconName) {
+    p.circle(at, 10.5, 1.4, color.alpha(0.35));
+    p.rounded(Rect::new(at.0 - 8.0, at.1 - 8.0, 16.0, 16.0), 5.0, color);
+    p.icon(
+        icon,
+        Rect::new(at.0 - 5.0, at.1 - 5.0, 10.0, 10.0),
+        Color::hex(0xFFFFFF),
+    );
+}
+
+/// 标题栏里的紧凑状态胶囊
+fn title_bar_chip(ui: &mut Ui<'_>, pal: Palette, color: Color, label: &str) {
     let style = Style::row()
-        .px(12)
-        .py(6)
-        .gap(8)
+        .px(9)
+        .py(3)
+        .gap(6)
         .items_center()
         .rounded(999.0)
-        .bg(led_color.alpha(pal.pill_bg_alpha))
-        .border(1, led_color.alpha(pal.pill_border_alpha));
+        .bg(color.alpha(pal.pill_bg_alpha))
+        .border(1, color.alpha(pal.pill_border_alpha));
     ui.container(style).children(|ui| {
-        draw_led(ui, led_color, 9.0, pulse);
+        draw_led(ui, color, 7.0, false);
         ui.text(label)
             .text_sm()
             .mono()
             .font_medium()
-            .letter_spacing(0.6)
+            .letter_spacing(0.5)
             .tabular_nums(true)
-            .text_color(t.foreground);
-        ui.text(state_txt)
-            .text_sm()
-            .letter_spacing(0.45)
-            .text_color(led_color);
+            .text_color(color);
     });
 }
 
-/// 侧边栏电台 RF 频谱信号条装饰
-fn draw_rf_spectrum_bar(ui: &mut Ui<'_>, pal: Palette, active: bool, seed: usize) {
-    ui.canvas(Sizing::FILL, 24).paint(move |p| {
-        let (w, h) = p.size();
-        let accent = if active { pal.green } else { pal.cyan };
-        p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, accent.alpha(0.09));
-        let bars = 24usize;
-        let step = (w - 16.0) / bars as f32;
-        for i in 0..bars {
-            let phase = ((i * 37 + seed * 13) % 100) as f32 / 100.0;
-            let env = 1.0 - ((i as f32 / (bars as f32 - 1.0)) * 2.0 - 1.0).abs() * 0.55;
-            let level = (0.22 + phase * 0.72) * env;
-            let bh = (level * (h - 8.0)).max(3.0);
-            let x = 8.0 + i as f32 * step;
-            let bar_color = if active && i % 5 == 0 {
-                pal.amber
+/// 首页总览里的单个站点自动推送开关胶囊
+#[allow(clippy::too_many_arguments)]
+fn site_auto_push_chip(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    cmd_tx: &mpsc::UnboundedSender<BackendCmd>,
+    plugin_id: &str,
+    name: &str,
+    visible: bool,
+    mode: &mut SitePushMode,
+    global_auto: bool,
+) {
+    if !visible || *mode == SitePushMode::Disabled {
+        return;
+    }
+    let t = ui.theme();
+    let auto_on = *mode == SitePushMode::Auto;
+    let dot_color = if auto_on && global_auto {
+        pal.green
+    } else if auto_on {
+        pal.cyan
+    } else {
+        pal.slate
+    };
+    let state_text = if auto_on && global_auto {
+        "自动"
+    } else if auto_on {
+        "暂停"
+    } else {
+        "手动"
+    };
+    let chip = Style::row()
+        .px(10)
+        .py(5)
+        .gap(7)
+        .items_center()
+        .rounded(999.0)
+        .bg(if auto_on {
+            dot_color.alpha(pal.pill_bg_alpha)
+        } else {
+            t.surface
+        })
+        .border(
+            1,
+            if auto_on {
+                dot_color.alpha(pal.pill_border_alpha)
             } else {
-                accent.alpha(0.45 + level * 0.55)
+                t.border
+            },
+        );
+    ui.container(chip).children(|ui| {
+        draw_led(ui, dot_color, 8.0, false);
+        ui.text(name)
+            .text_sm()
+            .mono()
+            .font_medium()
+            .letter_spacing(0.5)
+            .text_color(t.foreground);
+        ui.text(state_text).text_sm().muted();
+        let mut auto = auto_on;
+        if ui
+            .switch(&mut auto, "")
+            .tooltip(if auto_on {
+                "关闭后该站点仅手动推送，其他站点不受影响"
+            } else {
+                "开启后新通联会自动推送到该站点"
+            })
+            .changed()
+        {
+            *mode = if auto {
+                SitePushMode::Auto
+            } else {
+                SitePushMode::ManualOnly
             };
-            p.rounded(
-                Rect::new(x, (h - bh) / 2.0, (step - 2.0).max(2.0), bh),
-                1.5,
-                bar_color,
-            );
+            let _ = cmd_tx.send(BackendCmd::SetSiteAutoPush {
+                plugin_id: plugin_id.into(),
+                auto_push: auto,
+            });
+            if auto && !global_auto {
+                ui.toast("该站点已开启自动推送，但全局自动推送总开关当前关闭")
+                    .primary();
+            }
+        }
+        if *mode == SitePushMode::ManualOnly
+            && ui
+                .button("推送")
+                .outline()
+                .small()
+                .tooltip("立即向该站点手动推送待推记录")
+                .clicked()
+        {
+            let _ = cmd_tx.send(BackendCmd::ManualPushPlugin(Some(plugin_id.into())));
         }
     });
 }
@@ -4051,12 +5021,14 @@ impl App for HamLogPostApp {
             }
         }
 
-        ui.row().fill().children(|ui| {
-            self.render_sidebar(ui, &snap);
-            ui.container(Style::default().w(1).h_fill().bg(t.border));
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(24).children(|ui| {
-                    if let Some(alert) = &snap.persist_alert {
+        ui.column().fill().children(|ui| {
+            self.render_title_bar(ui, &snap);
+            ui.row().w_fill().h_fill().children(|ui| {
+                self.render_sidebar(ui, &snap);
+                ui.container(Style::default().w(1).h_fill().bg(t.border));
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().p(24).children(|ui| {
+                        if let Some(alert) = &snap.persist_alert {
                         let banner = Style::column()
                             .w_fill()
                             .p(14)
@@ -4099,11 +5071,13 @@ impl App for HamLogPostApp {
                     }
                     match self.page {
                         NavPage::Dashboard => self.render_dashboard(ui, &snap),
+                        NavPage::Logs => self.render_warehouse(ui, &snap),
                         NavPage::Listeners => self.render_listeners(ui, &snap),
                         NavPage::Plugins => self.render_plugins(ui, &snap),
                         NavPage::Backup => self.render_backup(ui, &snap),
                     }
                 });
+            });
             });
         });
         self.render_adif_overwrite_dialog(ui);
@@ -4116,35 +5090,60 @@ fn wake_ui(waker_slot: &OnceLock<Waker>) {
     }
 }
 
+fn map_qso_rows(items: Vec<QsoSummaryRow>) -> Vec<UiQsoItem> {
+    items
+        .into_iter()
+        .map(|r| UiQsoItem {
+            id: r.id,
+            callsign: r.callsign,
+            band: r.band,
+            mode: r.mode,
+            utc: format!("{} {}", r.qso_date_utc, r.time_on_utc),
+            source_app: r.source_app,
+            synced_sites: r.synced_sites,
+            failed_sites: r.failed_sites,
+        })
+        .collect()
+}
+
 fn refresh_db_snapshot(
     storage: &Storage,
     snap: &mut AppSnapshot,
-    qso_query: &str,
-    qso_page: usize,
+    warehouse_filter: &WarehouseFilter,
+    warehouse_page: usize,
 ) {
+    if snap.session_start_ms == 0 {
+        snap.session_start_ms = now_ms();
+    }
     if let Ok(total) = storage.count_active_qsos() {
         snap.total_qso_count = total;
     }
     if let Ok(synced) = storage.count_synced_outbox() {
         snap.total_synced_count = synced;
     }
-    if let Ok(page_res) = storage.query_qsos_page(qso_query, qso_page, QSO_PAGE_SIZE) {
-        snap.qso_page = page_res.page;
-        snap.qso_page_total = page_res.total;
-        snap.recent_qsos = page_res
-            .items
-            .into_iter()
-            .map(|r| UiQsoItem {
-                id: r.id,
-                callsign: r.callsign,
-                band: r.band,
-                mode: r.mode,
-                utc: format!("{} {}", r.qso_date_utc, r.time_on_utc),
-                source_app: r.source_app,
-                synced_sites: r.synced_sites,
-                failed_sites: r.failed_sites,
-            })
-            .collect();
+    // 首页只显示本次运行期间接收的日志
+    let session_filter = QsoFilter {
+        since_ms: Some(snap.session_start_ms),
+        ..Default::default()
+    };
+    if let Ok(page_res) = storage.query_qsos_filtered(&session_filter, 0, QSO_PAGE_SIZE) {
+        snap.session_qso_total = page_res.total;
+        snap.session_qsos = map_qso_rows(page_res.items);
+    }
+    // 日志仓库：全库筛选分页
+    let storage_filter = warehouse_filter.to_storage_filter();
+    if let Ok(page_res) =
+        storage.query_qsos_filtered(&storage_filter, warehouse_page, QSO_PAGE_SIZE)
+    {
+        snap.warehouse_page = page_res.page;
+        snap.warehouse_total = page_res.total;
+        snap.warehouse_qsos = map_qso_rows(page_res.items);
+    }
+    if let Ok(bands) = storage.distinct_qso_bands() {
+        snap.warehouse_bands = bands;
+    }
+    if let Ok(modes) = storage.distinct_qso_modes() {
+        snap.warehouse_modes = modes;
     }
     if let Ok(stats) = storage.load_band_mode_stats(10) {
         snap.band_mode_stats = stats;
@@ -4220,8 +5219,13 @@ fn spawn_backend(
             let mut credentials: BTreeMap<String, String> = secrets::load_secrets(&key_refs);
             let known_secret_accounts = secret_keys.clone();
             let mut backup_passphrase = String::new();
-            let mut qso_query = String::new();
-            let mut qso_page = 0usize;
+            let mut warehouse_filter = WarehouseFilter::default();
+            let mut warehouse_page = 0usize;
+            if let Ok(mut g) = shared.lock() {
+                if g.session_start_ms == 0 {
+                    g.session_start_ms = now_ms();
+                }
+            }
 
             sync_plugin_inventory(&storage, &registry, &shared);
 
@@ -4327,7 +5331,12 @@ fn spawn_backend(
                         };
                         if let Ok(mut g) = shared.lock() {
                             g.push_toast(message, is_err);
-                            refresh_db_snapshot(&storage, &mut g, &qso_query, qso_page);
+                            refresh_db_snapshot(
+                                &storage,
+                                &mut g,
+                                &warehouse_filter,
+                                warehouse_page,
+                            );
                         }
                         wake_ui(&waker_slot);
                     }
@@ -4362,7 +5371,12 @@ fn spawn_backend(
                                             }
                                         }
                                         g.persist_alert = None;
-                                        refresh_db_snapshot(&storage, &mut g, &qso_query, qso_page);
+                                        refresh_db_snapshot(
+                                            &storage,
+                                            &mut g,
+                                            &warehouse_filter,
+                                            warehouse_page,
+                                        );
                                     }
                                     wake_ui(&waker_slot);
                                 }
@@ -4390,8 +5404,8 @@ fn spawn_backend(
                             &qcs_plugin,
                             &mut credentials,
                             &mut backup_passphrase,
-                            &mut qso_query,
-                            &mut qso_page,
+                            &mut warehouse_filter,
+                            &mut warehouse_page,
                             &mut active_listeners,
                             &evt_tx,
                             storage_degraded,
@@ -4408,7 +5422,12 @@ fn spawn_backend(
                             msg
                         };
                         if let Ok(mut g) = shared.lock() {
-                            refresh_db_snapshot(&storage, &mut g, &qso_query, qso_page);
+                            refresh_db_snapshot(
+                                &storage,
+                                &mut g,
+                                &warehouse_filter,
+                                warehouse_page,
+                            );
                             if !final_msg.is_empty() {
                                 g.push_toast(final_msg, is_err);
                             }
@@ -4430,8 +5449,8 @@ async fn handle_cmd(
     qcs_plugin: &Arc<QcsPlugin>,
     credentials: &mut BTreeMap<String, String>,
     backup_passphrase: &mut String,
-    qso_query: &mut String,
-    qso_page: &mut usize,
+    warehouse_filter: &mut WarehouseFilter,
+    warehouse_page: &mut usize,
     active_listeners: &mut [ActiveListenerEntry],
     evt_tx: &mpsc::Sender<ReceivedEvent>,
     storage_degraded: bool,
@@ -4442,6 +5461,7 @@ async fn handle_cmd(
             &cmd,
             BackendCmd::ReloadPort { .. }
                 | BackendCmd::SetGlobalAutoPush(_)
+                | BackendCmd::SetSiteAutoPush { .. }
                 | BackendCmd::UpdateQcsPlugin { .. }
                 | BackendCmd::UpdateWebhookPlugin { .. }
                 | BackendCmd::UpdateQrzPlugin { .. }
@@ -4576,6 +5596,29 @@ async fn handle_cmd(
                 }
             }
         }
+        BackendCmd::SetSiteAutoPush {
+            plugin_id,
+            auto_push,
+        } => match storage.set_plugin_auto_push(&plugin_id, auto_push, now_ms()) {
+            Ok(true) => (
+                format!(
+                    "已{} {} 的自动推送",
+                    if auto_push { "开启" } else { "关闭" },
+                    friendly_plugin_name(&plugin_id)
+                ),
+                false,
+                true,
+            ),
+            Ok(false) => (
+                format!(
+                    "{} 当前未启用，无法单独开启自动推送",
+                    friendly_plugin_name(&plugin_id)
+                ),
+                true,
+                false,
+            ),
+            Err(e) => (format!("保存站点自动推送开关失败：{e}"), true, false),
+        },
         BackendCmd::UpdateQcsPlugin {
             enabled,
             auto_push,
@@ -4624,7 +5667,7 @@ async fn handle_cmd(
                     g.qcs_stations = stations;
                 }
                 (
-                    format!("已获取 {cnt} 个 QCS 已审核台站，请点选目标台站"),
+                    format!("已获取 {cnt} 个有效 QCS 台站（已自动过滤禁用台站），请点选目标台站"),
                     false,
                     false,
                 )
@@ -4704,9 +5747,9 @@ async fn handle_cmd(
             Ok(()) => ("波段与模式统计已刷新".into(), false, false),
             Err(e) => (format!("刷新统计失败：{e}"), true, false),
         },
-        BackendCmd::QueryQsos { query, page } => {
-            *qso_query = query;
-            *qso_page = page;
+        BackendCmd::QueryWarehouse { filter, page } => {
+            *warehouse_filter = filter;
+            *warehouse_page = page;
             (String::new(), false, false)
         }
         BackendCmd::LoadQsoDetail(qso_id) => match storage.load_qso_detail(qso_id) {
@@ -5754,6 +6797,7 @@ fn main() -> Result<(), cpui::Error> {
     let mut options = Options::new("HamLogPost · 日志驿站")
         .size(1260, 820)
         .min_size(960, 660)
+        .decorations(false)
         .locale(Locale::zh_cn())
         .appearance(if saved_dark {
             Appearance::Dark

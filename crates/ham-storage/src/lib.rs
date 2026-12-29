@@ -54,6 +54,20 @@ pub struct QsoPageResult {
     pub items: Vec<QsoSummaryRow>,
 }
 
+/// 日志仓库列表筛选条件
+#[derive(Debug, Clone, Default)]
+pub struct QsoFilter {
+    pub query: String,
+    pub band: Option<String>,
+    pub mode: Option<String>,
+    pub source_app: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub only_unsynced: bool,
+    /// 仅显示在该毫秒时间戳之后写入数据库的通联（用于“本次运行接收”）
+    pub since_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct QsoSiteSyncStatus {
     pub outbox_id: i64,
@@ -115,6 +129,12 @@ pub struct AdifExportOptions {
     pub source_app: Option<String>,
     /// 竞赛名过滤（包含匹配）
     pub contest_name: Option<String>,
+    /// 波段过滤（如 20M）
+    pub band: Option<String>,
+    /// 模式过滤（如 FT8）
+    pub mode: Option<String>,
+    /// 关键词过滤（呼号 / 网格 / 比赛 / 备注 / 波段 / 模式 / 来源）
+    pub query: Option<String>,
     /// true = 仅导出尚未同步或无同步成功记录的 QSO
     pub only_unsynced: bool,
     /// false = 严格基础模式；true = 保留扩展字段模式（含 extra_adif_json）
@@ -1224,25 +1244,91 @@ impl Storage {
         page: usize,
         page_size: usize,
     ) -> Result<QsoPageResult, StorageError> {
+        self.query_qsos_filtered(
+            &QsoFilter {
+                query: query.to_string(),
+                ..Default::default()
+            },
+            page,
+            page_size,
+        )
+    }
+
+    /// 按筛选条件查询本地通联日志（分页）
+    pub fn query_qsos_filtered(
+        &self,
+        filter: &QsoFilter,
+        page: usize,
+        page_size: usize,
+    ) -> Result<QsoPageResult, StorageError> {
         let page_size = page_size.clamp(1, 200);
-        let q = query.trim();
+        let q = filter.query.trim();
         let pat = if q.is_empty() {
             None
         } else {
             Some(format!("%{q}%"))
         };
+        let band = filter
+            .band
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mode = filter
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let source = filter
+            .source_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let date_from = filter
+            .date_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let date_to = filter
+            .date_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let since_ms = filter.since_ms;
+        let only_unsynced = filter.only_unsynced;
 
-        let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*)
-             FROM qsos q
-             WHERE q.is_deleted = 0
+        const WHERE_SQL: &str = "WHERE q.is_deleted = 0
                AND (?1 IS NULL
                     OR q.callsign LIKE ?1 COLLATE NOCASE
                     OR q.band LIKE ?1 COLLATE NOCASE
                     OR q.mode LIKE ?1 COLLATE NOCASE
+                    OR COALESCE(q.gridsquare, '') LIKE ?1 COLLATE NOCASE
+                    OR COALESCE(q.station_callsign, '') LIKE ?1 COLLATE NOCASE
                     OR COALESCE(q.contest_name, '') LIKE ?1 COLLATE NOCASE
-                    OR q.source_app LIKE ?1 COLLATE NOCASE)",
-            params![pat],
+                    OR COALESCE(q.comment, '') LIKE ?1 COLLATE NOCASE
+                    OR q.source_app LIKE ?1 COLLATE NOCASE)
+               AND (?2 IS NULL OR q.band = ?2 COLLATE NOCASE)
+               AND (?3 IS NULL OR q.mode = ?3 COLLATE NOCASE)
+               AND (?4 IS NULL OR q.source_app = ?4 COLLATE NOCASE)
+               AND (?5 IS NULL OR q.qso_date_utc >= ?5)
+               AND (?6 IS NULL OR q.qso_date_utc <= ?6)
+               AND (?7 IS NULL OR q.created_at_ms >= ?7)
+               AND (?8 = 0
+                    OR NOT EXISTS (SELECT 1 FROM sync_outbox o
+                                   WHERE o.qso_id = q.id AND o.synced_revision = q.revision))";
+
+        let count_sql = format!("SELECT COUNT(*) FROM qsos q {WHERE_SQL}");
+        let total: i64 = self.conn.query_row(
+            &count_sql,
+            params![
+                pat,
+                band,
+                mode,
+                source,
+                date_from,
+                date_to,
+                since_ms,
+                only_unsynced as i64
+            ],
             |r| r.get(0),
         )?;
 
@@ -1255,35 +1341,44 @@ impl Storage {
         };
         let offset = (safe_page * page_size) as i64;
 
-        let mut stmt = self.conn.prepare(
+        let list_sql = format!(
             "SELECT q.id, q.callsign, q.qso_date_utc, q.time_on_utc, q.band, q.mode, q.source_app,
                     (SELECT COUNT(*) FROM sync_outbox o WHERE o.qso_id = q.id AND o.synced_revision = q.revision) AS synced_cnt,
                     (SELECT COUNT(*) FROM sync_outbox o WHERE o.qso_id = q.id AND o.status IN ('retry', 'dead_letter')) AS failed_cnt
              FROM qsos q
-             WHERE q.is_deleted = 0
-               AND (?1 IS NULL
-                    OR q.callsign LIKE ?1 COLLATE NOCASE
-                    OR q.band LIKE ?1 COLLATE NOCASE
-                    OR q.mode LIKE ?1 COLLATE NOCASE
-                    OR COALESCE(q.contest_name, '') LIKE ?1 COLLATE NOCASE
-                    OR q.source_app LIKE ?1 COLLATE NOCASE)
+             {WHERE_SQL}
              ORDER BY q.qso_date_utc DESC, q.time_on_utc DESC, q.id DESC
-             LIMIT ?2 OFFSET ?3",
-        )?;
+             LIMIT ?9 OFFSET ?10"
+        );
+        let mut stmt = self.conn.prepare(&list_sql)?;
 
-        let rows = stmt.query_map(params![pat, page_size as i64, offset], |r| {
-            Ok(QsoSummaryRow {
-                id: r.get(0)?,
-                callsign: r.get(1)?,
-                qso_date_utc: r.get(2)?,
-                time_on_utc: r.get(3)?,
-                band: r.get(4)?,
-                mode: r.get(5)?,
-                source_app: r.get(6)?,
-                synced_sites: r.get::<_, i64>(7)? as usize,
-                failed_sites: r.get::<_, i64>(8)? as usize,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![
+                pat,
+                band,
+                mode,
+                source,
+                date_from,
+                date_to,
+                since_ms,
+                only_unsynced as i64,
+                page_size as i64,
+                offset
+            ],
+            |r| {
+                Ok(QsoSummaryRow {
+                    id: r.get(0)?,
+                    callsign: r.get(1)?,
+                    qso_date_utc: r.get(2)?,
+                    time_on_utc: r.get(3)?,
+                    band: r.get(4)?,
+                    mode: r.get(5)?,
+                    source_app: r.get(6)?,
+                    synced_sites: r.get::<_, i64>(7)? as usize,
+                    failed_sites: r.get::<_, i64>(8)? as usize,
+                })
+            },
+        )?;
         let mut items = Vec::new();
         for r in rows {
             items.push(r?);
@@ -1295,6 +1390,32 @@ impl Storage {
             page_size,
             items,
         })
+    }
+
+    /// 本地日志中出现过的波段列表（升序）
+    pub fn distinct_qso_bands(&self) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT band FROM qsos WHERE is_deleted = 0 AND band <> '' ORDER BY band ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 本地日志中出现过的模式列表（升序）
+    pub fn distinct_qso_modes(&self) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT mode FROM qsos WHERE is_deleted = 0 AND mode <> '' ORDER BY mode ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// 查询单条通联的完整信息以及在各站点的推送状态明细
@@ -1548,9 +1669,25 @@ impl Storage {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{s}%"));
+        let band = opts
+            .band
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mode = opts
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let query_pat = opts
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+        let only_unsynced = opts.only_unsynced;
 
-        let sql = if opts.only_unsynced {
-            "SELECT q.callsign, q.qso_date_utc, q.time_on_utc, q.band, q.mode,
+        let sql = "SELECT q.callsign, q.qso_date_utc, q.time_on_utc, q.band, q.mode,
                     q.station_callsign, q.rst_sent, q.rst_rcvd, q.gridsquare, q.freq_mhz, q.comment,
                     q.submode, q.operator, q.my_gridsquare, q.qso_date_off_utc, q.time_off_utc,
                     q.tx_pwr, q.contest_name, q.stx, q.srx, q.extra_adif_json
@@ -1560,28 +1697,36 @@ impl Storage {
                AND (?2 IS NULL OR q.qso_date_utc <= ?2)
                AND (?3 IS NULL OR LOWER(q.source_app) = LOWER(?3))
                AND (?4 IS NULL OR COALESCE(q.contest_name, '') LIKE ?4)
-               AND NOT EXISTS (
-                   SELECT 1 FROM sync_outbox o
-                   WHERE o.qso_id = q.id AND o.synced_revision = q.revision
-               )
-             ORDER BY q.qso_date_utc ASC, q.time_on_utc ASC, q.id ASC"
-        } else {
-            "SELECT q.callsign, q.qso_date_utc, q.time_on_utc, q.band, q.mode,
-                    q.station_callsign, q.rst_sent, q.rst_rcvd, q.gridsquare, q.freq_mhz, q.comment,
-                    q.submode, q.operator, q.my_gridsquare, q.qso_date_off_utc, q.time_off_utc,
-                    q.tx_pwr, q.contest_name, q.stx, q.srx, q.extra_adif_json
-             FROM qsos q
-             WHERE q.is_deleted = 0
-               AND (?1 IS NULL OR q.qso_date_utc >= ?1)
-               AND (?2 IS NULL OR q.qso_date_utc <= ?2)
-               AND (?3 IS NULL OR LOWER(q.source_app) = LOWER(?3))
-               AND (?4 IS NULL OR COALESCE(q.contest_name, '') LIKE ?4)
-             ORDER BY q.qso_date_utc ASC, q.time_on_utc ASC, q.id ASC"
-        };
+               AND (?5 IS NULL OR q.band = ?5 COLLATE NOCASE)
+               AND (?6 IS NULL OR q.mode = ?6 COLLATE NOCASE)
+               AND (?7 IS NULL
+                    OR q.callsign LIKE ?7 COLLATE NOCASE
+                    OR q.band LIKE ?7 COLLATE NOCASE
+                    OR q.mode LIKE ?7 COLLATE NOCASE
+                    OR COALESCE(q.gridsquare, '') LIKE ?7 COLLATE NOCASE
+                    OR COALESCE(q.station_callsign, '') LIKE ?7 COLLATE NOCASE
+                    OR COALESCE(q.contest_name, '') LIKE ?7 COLLATE NOCASE
+                    OR COALESCE(q.comment, '') LIKE ?7 COLLATE NOCASE
+                    OR q.source_app LIKE ?7 COLLATE NOCASE)
+               AND (?8 = 0
+                    OR NOT EXISTS (
+                        SELECT 1 FROM sync_outbox o
+                        WHERE o.qso_id = q.id AND o.synced_revision = q.revision
+                    ))
+             ORDER BY q.qso_date_utc ASC, q.time_on_utc ASC, q.id ASC";
 
         let mut stmt = self.conn.prepare(sql)?;
         let mut count = 0usize;
-        let mut rows = stmt.query(params![date_from, date_to, source_app, contest_pat])?;
+        let mut rows = stmt.query(params![
+            date_from,
+            date_to,
+            source_app,
+            contest_pat,
+            band,
+            mode,
+            query_pat,
+            only_unsynced as i64
+        ])?;
 
         while let Some(row) = rows.next()? {
             let call: String = row.get(0)?;
@@ -2050,6 +2195,84 @@ mod tests {
             source_app: "jtdx".into(),
             raw_payload: None,
         }
+    }
+
+    #[test]
+    fn filtered_query_supports_band_mode_source_date_and_since() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut first = sample_qso("JA1ABC", "20M");
+        first.source_uid = Some("uid-a".into());
+        let mut second = sample_qso("BG7ZAG", "40M");
+        second.source_uid = Some("uid-b".into());
+        second.mode = "SSB".into();
+        second.qso_date_utc = "20261219".into();
+        second.source_app = "n1mm".into();
+        let first_id = storage.upsert_qso(&first, 100).unwrap();
+        let second_id = storage.upsert_qso(&second, 200).unwrap();
+
+        let page = storage
+            .query_qsos_filtered(
+                &QsoFilter {
+                    band: Some("20m".into()),
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, first_id);
+
+        let page = storage
+            .query_qsos_filtered(
+                &QsoFilter {
+                    mode: Some("SSB".into()),
+                    source_app: Some("n1mm".into()),
+                    date_from: Some("20261219".into()),
+                    date_to: Some("20261219".into()),
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, second_id);
+
+        let page = storage
+            .query_qsos_filtered(
+                &QsoFilter {
+                    query: "zag".into(),
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, second_id);
+
+        let page = storage
+            .query_qsos_filtered(
+                &QsoFilter {
+                    since_ms: Some(150),
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, second_id);
+
+        assert_eq!(
+            storage.distinct_qso_bands().unwrap(),
+            vec!["20M".to_string(), "40M".to_string()]
+        );
+        assert_eq!(
+            storage.distinct_qso_modes().unwrap(),
+            vec!["FT8".to_string(), "SSB".to_string()]
+        );
     }
 
     #[test]

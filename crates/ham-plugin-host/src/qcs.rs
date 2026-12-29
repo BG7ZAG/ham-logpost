@@ -64,6 +64,95 @@ pub struct QcsStationItem {
     pub station_location: String,
     #[serde(default)]
     pub province_code: Option<String>,
+    /// 保留服务端返回的其余字段（如 enabled / status / disabled 等），用于识别被禁用的台站
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl QcsStationItem {
+    /// 台站是否处于启用（有效）状态；QCS 的台站列表会包含已禁用的历史台站。
+    pub fn is_active(&self) -> bool {
+        !station_looks_disabled(self)
+    }
+}
+
+fn station_looks_disabled(station: &QcsStationItem) -> bool {
+    station.extra.iter().any(|(key, value)| {
+        let key = key.to_ascii_lowercase();
+        match key.as_str() {
+            // 正向开关字段：false / 0 表示已停用
+            "enabled" | "is_enabled" | "enable" | "is_enable" | "active" | "is_active"
+            | "valid" | "is_valid" | "available" | "is_available" => flag_is_false(value),
+            // 反向开关字段：true / 1 表示已停用
+            "disabled" | "is_disabled" | "disable" | "is_disable" | "deleted" | "is_deleted"
+            | "banned" | "is_banned" => flag_is_true(value),
+            // 状态字段：识别常见的禁用/停用取值
+            "status" | "state" | "station_status" | "stationstate" | "audit_status"
+            | "review_status" | "verify_status" => status_means_disabled(value),
+            _ => false,
+        }
+    })
+}
+
+fn flag_is_false(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => !*b,
+        serde_json::Value::Number(n) => n.as_i64() == Some(0),
+        serde_json::Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | "disabled" | "inactive" | "禁用" | "停用" | "未启用"
+        ),
+        _ => false,
+    }
+}
+
+fn flag_is_true(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+        serde_json::Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "disabled" | "禁用" | "停用" | "已禁用" | "已停用"
+        ),
+        _ => false,
+    }
+}
+
+fn status_means_disabled(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(b) => !*b,
+        serde_json::Value::Number(n) => n.as_i64() == Some(0),
+        serde_json::Value::String(s) => {
+            let v = s.trim().to_ascii_lowercase();
+            if matches!(
+                v.as_str(),
+                "0" | "disabled"
+                    | "inactive"
+                    | "banned"
+                    | "blocked"
+                    | "deleted"
+                    | "rejected"
+                    | "停用"
+                    | "禁用"
+                    | "已停用"
+                    | "已禁用"
+                    | "无效"
+                    | "已删除"
+                    | "已驳回"
+            ) {
+                return true;
+            }
+            v.parse::<i64>().is_ok_and(|n| n == 0)
+        }
+        _ => false,
+    }
+}
+
+fn filter_active_stations(stations: Vec<QcsStationItem>) -> Vec<QcsStationItem> {
+    stations
+        .into_iter()
+        .filter(QcsStationItem::is_active)
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,7 +284,8 @@ impl QcsPlugin {
             return Err(format!("QCS 错误 ({}): {}", body.code, body.msg));
         }
 
-        Ok(body.data.unwrap_or_default())
+        // 过滤掉已禁用的台站，只返回有效台站供配置页选择
+        Ok(filter_active_stations(body.data.unwrap_or_default()))
     }
 }
 
@@ -779,5 +869,23 @@ mod tests {
         let (mut dto, creds) = sample_qcs_record();
         dto.qcs_identity = None;
         assert!(dto_to_qcs_item(&dto, &creds, 1).is_err());
+    }
+
+    #[test]
+    fn station_filter_hides_disabled_and_keeps_valid_ones() {
+        let raw = serde_json::json!([
+            { "id": 1, "callsign": "BG7ZAG", "status": 1 },
+            { "id": 2, "callsign": "BG7ZA1", "status": 0 },
+            { "id": 3, "callsign": "BG7ZA2", "is_enabled": false },
+            { "id": 4, "callsign": "BG7ZA3", "enabled": true },
+            { "id": 5, "callsign": "BG7ZA4", "disabled": true },
+            { "id": 6, "callsign": "BG7ZA5", "is_disabled": 1 },
+            { "id": 7, "callsign": "BG7ZA6", "status": "disabled" },
+            { "id": 8, "callsign": "BG7ZA7" }
+        ]);
+        let stations: Vec<QcsStationItem> = serde_json::from_value(raw).unwrap();
+        let active = filter_active_stations(stations);
+        let ids: Vec<i64> = active.iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![1, 4, 8]);
     }
 }
