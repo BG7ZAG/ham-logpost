@@ -64,14 +64,31 @@ pub struct QcsStationItem {
     pub station_location: String,
     #[serde(default)]
     pub province_code: Option<String>,
-    /// 保留服务端返回的其余字段（如 enabled / status / disabled 等），用于识别被禁用的台站
+    /// 审核状态（qsl-services: 1 = 已通过）
+    #[serde(default)]
+    pub status: Option<i16>,
+    /// 是否被管理员禁用（qsl-services `station.disabled`）
+    #[serde(default)]
+    pub disabled: Option<bool>,
+    /// 是否为历史呼号台站（仅允许历史 QSO 导入）
+    #[serde(default)]
+    pub historical_only: bool,
+    /// 保留服务端返回的其余字段，兼容未来字段命名变化
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl QcsStationItem {
-    /// 台站是否处于启用（有效）状态；QCS 的台站列表会包含已禁用的历史台站。
+    /// 台站是否处于启用（有效）状态；对齐 qsl-services：disabled == true 或审核状态非已通过均视为无效。
     pub fn is_active(&self) -> bool {
+        if self.disabled.unwrap_or(false) {
+            return false;
+        }
+        if let Some(status) = self.status
+            && status != 1
+        {
+            return false;
+        }
         !station_looks_disabled(self)
     }
 }
@@ -874,18 +891,18 @@ mod tests {
     #[test]
     fn station_filter_hides_disabled_and_keeps_valid_ones() {
         let raw = serde_json::json!([
-            { "id": 1, "callsign": "BG7ZAG", "status": 1 },
-            { "id": 2, "callsign": "BG7ZA1", "status": 0 },
-            { "id": 3, "callsign": "BG7ZA2", "is_enabled": false },
-            { "id": 4, "callsign": "BG7ZA3", "enabled": true },
-            { "id": 5, "callsign": "BG7ZA4", "disabled": true },
-            { "id": 6, "callsign": "BG7ZA5", "is_disabled": 1 },
-            { "id": 7, "callsign": "BG7ZA6", "status": "disabled" },
+            { "id": 1, "callsign": "BG7ZAG", "status": 1, "disabled": null },
+            { "id": 2, "callsign": "BG7ZA1", "status": 0, "disabled": null },
+            { "id": 3, "callsign": "BG7ZA2", "status": 1, "disabled": true },
+            { "id": 4, "callsign": "BG7ZA3", "status": 1, "disabled": false, "historical_only": true },
+            { "id": 5, "callsign": "BG7ZA4", "status": 1 },
+            { "id": 6, "callsign": "BG7ZA5", "is_enabled": false },
+            { "id": 7, "callsign": "BG7ZA6", "is_disabled": 1 },
             { "id": 8, "callsign": "BG7ZA7" }
         ]);
         let stations: Vec<QcsStationItem> = serde_json::from_value(raw).unwrap();
         let active = filter_active_stations(stations);
         let ids: Vec<i64> = active.iter().map(|s| s.id).collect();
-        assert_eq!(ids, vec![1, 4, 8]);
+        assert_eq!(ids, vec![1, 4, 5, 8]);
     }
 }

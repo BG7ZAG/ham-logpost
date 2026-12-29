@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sync_jobs::SyncJobs;
-use time::{Duration, OffsetDateTime};
+use time::{Duration, Month, OffsetDateTime};
 use tokio::sync::{mpsc, watch};
 use tray::{TrayAction, TrayController};
 
@@ -309,6 +309,20 @@ struct WarehouseFilter {
     only_unsynced: bool,
 }
 
+/// 将 YYYYMMDD / YYYY-MM-DD 等输入规范化为 YYYYMMDD；无效返回 None
+fn normalize_date_input(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 8 {
+        return None;
+    }
+    let year: i32 = digits[0..4].parse().ok()?;
+    let month_num: u8 = digits[4..6].parse().ok()?;
+    let day: u8 = digits[6..8].parse().ok()?;
+    let month = Month::try_from(month_num).ok()?;
+    time::Date::from_calendar_date(year, month, day).ok()?;
+    Some(digits)
+}
+
 impl WarehouseFilter {
     fn to_storage_filter(&self) -> QsoFilter {
         let opt = |s: &str| {
@@ -324,8 +338,8 @@ impl WarehouseFilter {
             band: opt(&self.band),
             mode: opt(&self.mode),
             source_app: opt(&self.source_app),
-            date_from: opt(&self.date_from),
-            date_to: opt(&self.date_to),
+            date_from: normalize_date_input(&self.date_from),
+            date_to: normalize_date_input(&self.date_to),
             only_unsynced: self.only_unsynced,
             since_ms: None,
         }
@@ -362,6 +376,9 @@ struct AppSnapshot {
     toast_msg: String,
     toast_is_error: bool,
     persist_alert: Option<String>,
+    /// 站点自动推送开关持久化失败时回滚 UI 状态
+    site_mode_fix_seq: u64,
+    site_mode_fix: Option<(String, SitePushMode)>,
 }
 
 impl AppSnapshot {
@@ -638,6 +655,7 @@ struct HamLogPostApp {
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
     last_toast_seq: u64,
     last_restored_seq: u64,
+    last_site_mode_fix_seq: u64,
     // 日志仓库筛选状态
     logs_query: String,
     logs_band: String,
@@ -920,6 +938,7 @@ impl HamLogPostApp {
             cmd_tx,
             last_toast_seq: 0,
             last_restored_seq: 0,
+            last_site_mode_fix_seq: 0,
             logs_query: String::new(),
             logs_band: String::new(),
             logs_mode: String::new(),
@@ -1124,7 +1143,7 @@ impl HamLogPostApp {
         });
     }
 
-    /// 自绘顶部标题栏：品牌标识 + 运行状态胶囊 + UTC 时钟 + 窗口控制按钮
+    /// 自绘顶部标题栏：品牌标识 + 监听状态 + UTC 时钟 + 窗口控制按钮
     fn render_title_bar(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
         let t = ui.theme();
         let pal = Palette::from_theme(t);
@@ -1144,31 +1163,6 @@ impl HamLogPostApp {
             pal.slate
         };
         let listen_text = format!("监听 {active_listeners}/{listener_total}");
-        // 标题栏状态需与站点实际配置一致：只统计已启用且开启自动推送的站点
-        let site_states = [
-            (self.is_qcs_configured(), self.qcs_mode),
-            (self.is_qrz_configured(), self.qrz_mode),
-            (self.is_clublog_configured(), self.clublog_mode),
-            (self.is_wavelog_configured(), self.wavelog_mode),
-            (self.is_webhook_configured(), self.webhook_mode),
-        ];
-        let enabled_sites = site_states
-            .iter()
-            .filter(|(configured, mode)| *configured && *mode != SitePushMode::Disabled)
-            .count();
-        let auto_sites = site_states
-            .iter()
-            .filter(|(configured, mode)| *configured && *mode == SitePushMode::Auto)
-            .count();
-        let (push_color, push_text) = if enabled_sites == 0 {
-            (pal.slate, "仅本地保存".to_string())
-        } else if !self.global_auto_push {
-            (pal.amber, "自动推送已暂停".to_string())
-        } else if auto_sites == 0 {
-            (pal.cyan, "仅手动推送".to_string())
-        } else {
-            (pal.green, format!("自动推送 · {auto_sites} 站"))
-        };
 
         ui.column().w_fill().children(|ui| {
             ui.row()
@@ -1205,7 +1199,6 @@ impl HamLogPostApp {
                         });
                         ui.container(Style::default().w(1).h(18).bg(t.border));
                         title_bar_chip(ui, pal, listen_color, &listen_text);
-                        title_bar_chip(ui, pal, push_color, &push_text);
                     });
 
                     ui.row().gap(6).items_center().children(|ui| {
@@ -1532,7 +1525,7 @@ impl HamLogPostApp {
             .any(|s| s.last_ms.is_some_and(|ms| now.saturating_sub(ms) < 1600));
         let tx_active = sites
             .iter()
-            .any(|s| s.last_sync.is_some_and(|ms| now.saturating_sub(ms) < 2200));
+            .any(|s| s.last_sync.is_some_and(|ms| now.saturating_sub(ms) < 1800));
         if rx_active || tx_active {
             ui.request_repaint();
         }
@@ -2108,8 +2101,8 @@ impl HamLogPostApp {
                                 }
                             };
                             let options = AdifExportOptions {
-                                date_from: opt(&self.logs_date_from),
-                                date_to: opt(&self.logs_date_to),
+                                date_from: normalize_date_input(&self.logs_date_from),
+                                date_to: normalize_date_input(&self.logs_date_to),
                                 source_app: opt(&self.logs_source),
                                 band: opt(&self.logs_band),
                                 mode: opt(&self.logs_mode),
@@ -2224,6 +2217,15 @@ impl HamLogPostApp {
                     {
                         requery = true;
                         target_page = 0;
+                    }
+                    let date_bad = (!self.logs_date_from.trim().is_empty()
+                        && normalize_date_input(&self.logs_date_from).is_none())
+                        || (!self.logs_date_to.trim().is_empty()
+                            && normalize_date_input(&self.logs_date_to).is_none());
+                    if date_bad {
+                        ui.text("日期格式应为 YYYYMMDD")
+                            .text_sm()
+                            .text_color(pal.red);
                     }
                     let prev = self.logs_only_unsynced;
                     if ui.switch(&mut self.logs_only_unsynced, "仅未同步").changed()
@@ -4448,7 +4450,7 @@ fn draw_flow_diagram(
         let pts = bezier_points(from, (from.0 + 42.0, from.1), (to.0 - 42.0, to.1), to, 24);
         let active = site
             .last_sync
-            .is_some_and(|ms| now.saturating_sub(ms) < 2200);
+            .is_some_and(|ms| now.saturating_sub(ms) < 1800);
         let base = if active {
             site.color.alpha(0.35)
         } else {
@@ -5011,6 +5013,21 @@ impl App for HamLogPostApp {
             }
         }
 
+        // 站点自动推送开关保存失败时回滚界面状态
+        if snap.site_mode_fix_seq != self.last_site_mode_fix_seq {
+            self.last_site_mode_fix_seq = snap.site_mode_fix_seq;
+            if let Some((plugin_id, mode)) = &snap.site_mode_fix {
+                match plugin_id.as_str() {
+                    QCS_PLUGIN_ID => self.qcs_mode = *mode,
+                    QRZ_PLUGIN_ID => self.qrz_mode = *mode,
+                    CLUBLOG_PLUGIN_ID => self.clublog_mode = *mode,
+                    WAVELOG_PLUGIN_ID => self.wavelog_mode = *mode,
+                    WEBHOOK_PLUGIN_ID => self.webhook_mode = *mode,
+                    _ => {}
+                }
+            }
+        }
+
         // 消费后台新产生的反馈消息，弹出自动消失的 Toast 提示
         if snap.toast_seq != self.last_toast_seq && !snap.toast_msg.is_empty() {
             self.last_toast_seq = snap.toast_seq;
@@ -5221,10 +5238,10 @@ fn spawn_backend(
             let mut backup_passphrase = String::new();
             let mut warehouse_filter = WarehouseFilter::default();
             let mut warehouse_page = 0usize;
-            if let Ok(mut g) = shared.lock() {
-                if g.session_start_ms == 0 {
-                    g.session_start_ms = now_ms();
-                }
+            if let Ok(mut g) = shared.lock()
+                && g.session_start_ms == 0
+            {
+                g.session_start_ms = now_ms();
             }
 
             sync_plugin_inventory(&storage, &registry, &shared);
@@ -5343,6 +5360,17 @@ fn spawn_backend(
                     Some(evt) = evt_rx.recv() => {
                         if storage_degraded {
                             continue;
+                        }
+                        // 收到任意 UDP 包立即同步监听活动状态，保证首页数据流动画及时响应
+                        let snaps: Vec<ListenerStatusSnapshot> = active_listeners
+                            .iter_mut()
+                            .map(|entry| {
+                                entry.sync_status();
+                                entry.status.clone()
+                            })
+                            .collect();
+                        if let Ok(mut g) = shared.lock() {
+                            g.listeners = snaps;
                         }
                         if let IngestPacket::Qso { event_type, record } = evt.packet {
                             let ts = now_ms();
@@ -5599,26 +5627,46 @@ async fn handle_cmd(
         BackendCmd::SetSiteAutoPush {
             plugin_id,
             auto_push,
-        } => match storage.set_plugin_auto_push(&plugin_id, auto_push, now_ms()) {
-            Ok(true) => (
-                format!(
-                    "已{} {} 的自动推送",
-                    if auto_push { "开启" } else { "关闭" },
-                    friendly_plugin_name(&plugin_id)
+        } => {
+            let result = storage.set_plugin_auto_push(&plugin_id, auto_push, now_ms());
+            let revert = |shared: &Arc<Mutex<AppSnapshot>>, storage: &Storage| {
+                let actual = storage
+                    .load_plugin_configs()
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|p| p.plugin_id == plugin_id))
+                    .map(|p| SitePushMode::from_flags(p.enabled, p.auto_push));
+                if let (Some(mode), Ok(mut g)) = (actual, shared.lock()) {
+                    g.site_mode_fix = Some((plugin_id.clone(), mode));
+                    g.site_mode_fix_seq = g.site_mode_fix_seq.wrapping_add(1);
+                }
+            };
+            match result {
+                Ok(true) => (
+                    format!(
+                        "已{} {} 的自动推送",
+                        if auto_push { "开启" } else { "关闭" },
+                        friendly_plugin_name(&plugin_id)
+                    ),
+                    false,
+                    true,
                 ),
-                false,
-                true,
-            ),
-            Ok(false) => (
-                format!(
-                    "{} 当前未启用，无法单独开启自动推送",
-                    friendly_plugin_name(&plugin_id)
-                ),
-                true,
-                false,
-            ),
-            Err(e) => (format!("保存站点自动推送开关失败：{e}"), true, false),
-        },
+                Ok(false) => {
+                    revert(shared, storage);
+                    (
+                        format!(
+                            "{} 当前未启用，无法单独开启自动推送",
+                            friendly_plugin_name(&plugin_id)
+                        ),
+                        true,
+                        false,
+                    )
+                }
+                Err(e) => {
+                    revert(shared, storage);
+                    (format!("保存站点自动推送开关失败：{e}"), true, false)
+                }
+            }
+        }
         BackendCmd::UpdateQcsPlugin {
             enabled,
             auto_push,
@@ -5723,13 +5771,24 @@ async fn handle_cmd(
                     false,
                 );
             }
+            let site_name = plugin_id.as_deref().map(friendly_plugin_name);
             match storage.enqueue_manual_push(plugin_id.as_deref(), now_ms()) {
                 Ok(0) => (
-                    "所有已启用站点的日志均为最新，无需补推".into(),
+                    match site_name {
+                        Some(name) => format!("{name} 的日志均为最新，无需补推"),
+                        None => "所有已启用站点的日志均为最新，无需补推".to_string(),
+                    },
                     false,
                     false,
                 ),
-                Ok(n) => (format!("已提交 {n} 条通联记录，正在后台推送"), false, false),
+                Ok(n) => (
+                    match site_name {
+                        Some(name) => format!("已提交 {n} 条通联记录，正在向 {name} 推送"),
+                        None => format!("已提交 {n} 条通联记录，正在后台推送"),
+                    },
+                    false,
+                    false,
+                ),
                 Err(e) => (format!("手动推送失败：{e}"), true, false),
             }
         }
