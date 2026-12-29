@@ -132,6 +132,21 @@ impl Storage {
         Ok(())
     }
 
+    /// 单独设置某个已启用站点的自动推送开关，保持站点启用状态不变；返回是否命中已启用站点
+    pub fn set_plugin_auto_push(
+        &self,
+        plugin_id: &str,
+        auto_push: bool,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE plugins SET auto_push = ?2, updated_at_ms = ?3
+             WHERE plugin_id = ?1 AND enabled = 1",
+            params![plugin_id, auto_push as i64, now_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// 去重标记、通联与队列在同一个事务内提交。
     pub fn ingest_qso_with_frame_dedup(
         &mut self,
@@ -940,6 +955,54 @@ mod tests {
             let manual = storage.claim_due_outbox(SITE, 6, 1).unwrap().remove(0);
             assert_eq!(manual.comment.as_deref(), Some("local edit"));
         }
+    }
+
+    #[test]
+    fn per_site_auto_push_switch_only_touches_enabled_site() {
+        let (mut storage, mut record) = fixture();
+        storage
+            .upsert_plugin_config(SITE, "1", true, true, 1)
+            .unwrap();
+        storage
+            .upsert_plugin_config("disabled-site", "1", false, true, 1)
+            .unwrap();
+
+        assert!(storage.set_plugin_auto_push(SITE, false, 2).unwrap());
+        let site = storage
+            .load_plugin_configs()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.plugin_id == SITE)
+            .unwrap();
+        assert!(site.enabled);
+        assert!(!site.auto_push);
+
+        assert!(
+            !storage
+                .set_plugin_auto_push("disabled-site", false, 3)
+                .unwrap()
+        );
+        assert!(!storage.set_plugin_auto_push("missing", false, 3).unwrap());
+
+        storage.upsert_qso_and_enqueue(&record, Upsert, 4).unwrap();
+        record.comment = Some("edit after disabling site auto push".into());
+        assert_eq!(
+            storage
+                .upsert_qso_and_enqueue(&record, Upsert, 5)
+                .unwrap()
+                .1,
+            0
+        );
+        assert_eq!(storage.enqueue_manual_push(Some(SITE), 6).unwrap(), 1);
+        assert!(storage.set_plugin_auto_push(SITE, true, 7).unwrap());
+        record.comment = Some("edit after re-enabling site auto push".into());
+        assert_eq!(
+            storage
+                .upsert_qso_and_enqueue(&record, Upsert, 8)
+                .unwrap()
+                .1,
+            1
+        );
     }
 
     #[test]
