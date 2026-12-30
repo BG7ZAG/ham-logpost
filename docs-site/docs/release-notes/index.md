@@ -9,6 +9,17 @@ HamLogPost（日志驿站）采用语义化版本号；Beta 版本号包含预�
 
 ## 当前版本
 
+### [v0.1.0-beta.5](/release-notes/v0.1.0-beta.5)
+
+2026-12-30 · 公开 Beta
+
+自绘标题栏、首页实时数据流、日志仓库和系统设置；站点独立开关与单站推送；QCS 过滤禁用台站；新增一键自动更新与最近更新日志。
+
+- [查看完整发布说明](/release-notes/v0.1.0-beta.5)
+- [下载发布包](https://github.com/BG7ZAG/ham-logpost/releases)
+
+## 历史版本
+
 ### [v0.1.0-beta.4](/release-notes/v0.1.0-beta.4)
 
 2026-12-29 · 公开 Beta
@@ -17,8 +28,6 @@ HamLogPost（日志驿站）采用语义化版本号；Beta 版本号包含预�
 
 - [查看完整发布说明](/release-notes/v0.1.0-beta.4)
 - [下载发布包](https://github.com/BG7ZAG/ham-logpost/releases)
-
-## 历史版本
 
 ### [v0.1.0-beta.3](/release-notes/v0.1.0-beta.3)
 

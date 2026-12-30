@@ -3,6 +3,7 @@
 mod adif_export;
 mod sync_jobs;
 mod tray;
+mod updates;
 
 use adif_export::{WriteMode, validate_target, write_adif_atomically, write_bytes_atomically};
 use cpui::{
@@ -34,6 +35,10 @@ use sync_jobs::SyncJobs;
 use time::{Duration, Month, OffsetDateTime};
 use tokio::sync::{mpsc, watch};
 use tray::{TrayAction, TrayController};
+use updates::{
+    UpdateInfo, download_and_apply_update, fetch_latest_update, open_in_browser,
+    parse_release_notes, run_updater_if_requested,
+};
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../assets/logo.png");
 const WEBHOOK_PLUGIN_ID: &str = "webhook-builtin";
@@ -54,6 +59,9 @@ const DLG_CFG_IMPORT: &str = "cfg-import-dialog";
 const DLG_DIAG_EXPORT: &str = "diag-export-dialog";
 const DLG_QSO_DETAIL: &str = "qso-detail-dialog";
 const DLG_CONFIRM_ADIF_OVERWRITE: &str = "confirm-adif-overwrite-dialog";
+const DLG_CLOSE_CONFIRM: &str = "close-confirm-dialog";
+const DLG_UPDATE: &str = "update-dialog";
+const DLG_RELEASE_NOTES: &str = "release-notes-dialog";
 const WASM_PLUGINS_DIR: &str = "plugins";
 const QSO_PAGE_SIZE: usize = 15;
 
@@ -113,17 +121,25 @@ impl FontPreset {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Standard => "标准",
-            Self::Comfortable => "舒适大字",
-            Self::ExtraLarge => "特大护眼",
+            Self::Standard => "紧凑",
+            Self::Comfortable => "舒适（默认）",
+            Self::ExtraLarge => "大字",
         }
     }
 
     fn short_label(self) -> &'static str {
         match self {
-            Self::Standard => "A 常规",
-            Self::Comfortable => "A+ 舒适",
-            Self::ExtraLarge => "A++ 护眼",
+            Self::Standard => "紧凑",
+            Self::Comfortable => "舒适",
+            Self::ExtraLarge => "大字",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Comfortable,
+            Self::Comfortable => Self::ExtraLarge,
+            Self::ExtraLarge => Self::Standard,
         }
     }
 
@@ -140,14 +156,6 @@ impl FontPreset {
             "standard" => Self::Standard,
             "extra_large" => Self::ExtraLarge,
             _ => Self::Comfortable,
-        }
-    }
-
-    fn next(self) -> Self {
-        match self {
-            Self::Standard => Self::Comfortable,
-            Self::Comfortable => Self::ExtraLarge,
-            Self::ExtraLarge => Self::Standard,
         }
     }
 }
@@ -176,6 +184,45 @@ impl SitePushMode {
             Self::ManualOnly => (true, false),
             Self::Auto => (true, true),
         }
+    }
+}
+
+/// 关闭主窗口时的行为（可从设置中记忆）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CloseAction {
+    #[default]
+    Ask,
+    Background,
+    Quit,
+}
+
+impl CloseAction {
+    fn from_key(key: &str) -> Self {
+        match key {
+            "background" => Self::Background,
+            "quit" => Self::Quit,
+            _ => Self::Ask,
+        }
+    }
+
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Background => "background",
+            Self::Quit => "quit",
+        }
+    }
+}
+
+const CLOSE_ACTION_OPTIONS: [(CloseAction, &str); 3] = [
+    (CloseAction::Ask, "每次询问"),
+    (CloseAction::Background, "后台运行"),
+    (CloseAction::Quit, "关闭应用"),
+];
+
+fn persist_close_action(choice: CloseAction) {
+    if let Ok(storage) = Storage::open("hamlogpost.db") {
+        let _ = storage.set_setting("ui.close_action", choice.as_key(), now_ms());
     }
 }
 
@@ -379,6 +426,14 @@ struct AppSnapshot {
     /// 站点自动推送开关持久化失败时回滚 UI 状态
     site_mode_fix_seq: u64,
     site_mode_fix: Option<(String, SitePushMode)>,
+    /// 检测到新版本时的发布信息
+    update_info: Option<UpdateInfo>,
+    /// Some = 正在下载/安装更新的进度百分比
+    update_progress: Option<u32>,
+    update_error: Option<String>,
+    recent_release: Option<UpdateInfo>,
+    release_notes_loading: bool,
+    release_notes_error: Option<String>,
 }
 
 impl AppSnapshot {
@@ -387,6 +442,16 @@ impl AppSnapshot {
         self.toast_msg = msg.into();
         self.toast_is_error = is_error;
     }
+}
+
+enum UpdateTaskResult {
+    Check {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    Notes {
+        result: Result<Option<UpdateInfo>, String>,
+    },
 }
 
 enum BackendCmd {
@@ -429,6 +494,13 @@ enum BackendCmd {
         page: usize,
     },
     LoadQsoDetail(i64),
+    CheckUpdate {
+        manual: bool,
+    },
+    ApplyUpdate,
+    LoadReleaseNotes,
+    SkipUpdateVersion,
+    SetUpdateEnabled(bool),
     ExportDiagnostics {
         path: String,
     },
@@ -640,6 +712,7 @@ enum NavPage {
     Listeners,
     Plugins,
     Backup,
+    Settings,
 }
 
 struct HamLogPostApp {
@@ -650,6 +723,11 @@ struct HamLogPostApp {
     tray: Option<TrayController>,
     hide_requested: Option<Window>,
     force_quit: bool,
+    close_choice: CloseAction,
+    update_enabled: bool,
+    close_prompt_pending: bool,
+    close_target_window: Option<Window>,
+    close_remember: bool,
     waker_slot: Arc<OnceLock<Waker>>,
     shared: Arc<Mutex<AppSnapshot>>,
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
@@ -731,6 +809,18 @@ impl HamLogPostApp {
         };
         let storage_degraded = storage_error.is_some();
 
+        let close_choice = storage
+            .get_setting("ui.close_action")
+            .ok()
+            .flatten()
+            .map(|v| CloseAction::from_key(&v))
+            .unwrap_or_default();
+        let update_enabled = storage
+            .get_setting("update.enabled")
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true);
         let global_auto_push = storage.is_global_auto_push().unwrap_or(true);
         let saved_listeners = storage.load_listener_configs().unwrap_or_default();
         let saved_plugins = storage.load_plugin_configs().unwrap_or_default();
@@ -933,6 +1023,11 @@ impl HamLogPostApp {
             tray,
             hide_requested: None,
             force_quit: false,
+            close_choice,
+            update_enabled,
+            close_prompt_pending: false,
+            close_target_window: None,
+            close_remember: false,
             waker_slot,
             shared,
             cmd_tx,
@@ -1202,6 +1297,18 @@ impl HamLogPostApp {
                     });
 
                     ui.row().gap(6).items_center().children(|ui| {
+                        if let Some(info) = &snap.update_info {
+                            if ui
+                                .button(format!("有新版本 {}", info.tag))
+                                .outline()
+                                .small()
+                                .icon(IconName::Bell)
+                                .tooltip("点击查看更新内容与一键更新")
+                                .clicked()
+                            {
+                                ui.open_dialog(DLG_UPDATE);
+                            }
+                        }
                         utc_clock_badge(ui, pal);
                         ui.container(Style::default().w(1).h(18).bg(t.border));
                         if ui
@@ -1376,6 +1483,8 @@ impl HamLogPostApp {
                 .icon(IconName::Globe);
                 ui.sidebar_item(&mut self.page, NavPage::Backup, "导出与备份")
                     .icon(IconName::Cloud);
+                ui.sidebar_item(&mut self.page, NavPage::Settings, "系统设置")
+                    .icon(IconName::Settings);
             });
 
             ui.spacer();
@@ -1397,15 +1506,16 @@ impl HamLogPostApp {
                 });
             }
 
-            // 左下角紧凑并排一行：字号切换 + 深浅模式切换（操作反馈走 Toast）
+            // 侧栏底部快捷外观切换（完整设置见「系统设置」）
             ui.container(Style::default().w_fill().h(1).bg(t.border));
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .button(self.font_preset.short_label())
+                    .icon(IconName::Font)
                     .outline()
                     .small()
                     .w_fill()
-                    .tooltip("点击循环切换字体大小（标准 / 舒适大字 / 特大护眼）")
+                    .tooltip("点击循环切换字号：紧凑 / 舒适 / 大字")
                     .clicked()
                 {
                     self.font_preset = self.font_preset.next();
@@ -3252,8 +3362,9 @@ impl HamLogPostApp {
                         });
                     ui.row()
                         .w_fill()
-                        .justify_between()
+                        .justify_end()
                         .items_center()
+                        .gap(8)
                         .children(|ui| {
                             if ui.button("测试连通").outline().small().clicked() {
                                 let _ = self.cmd_tx.send(BackendCmd::TestExternalPlugin {
@@ -3261,26 +3372,22 @@ impl HamLogPostApp {
                                     credentials_json: self.editing_wasm_creds_json.clone(),
                                 });
                             }
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("取消").ghost().small().clicked() {
-                                    ui.close_dialog(DLG_WASM_CFG);
-                                }
-                                if ui.button("保存并生效").primary().small().clicked() {
-                                    let (en, ap) = self.editing_wasm_mode.to_flags();
-                                    self.external_modes.insert(
-                                        self.editing_wasm_id.clone(),
-                                        self.editing_wasm_mode,
-                                    );
-                                    let _ = self.cmd_tx.send(BackendCmd::UpdateExternalPlugin {
-                                        plugin_id: self.editing_wasm_id.clone(),
-                                        version: self.editing_wasm_version.clone(),
-                                        enabled: en,
-                                        auto_push: ap,
-                                        credentials_json: self.editing_wasm_creds_json.clone(),
-                                    });
-                                    ui.close_dialog(DLG_WASM_CFG);
-                                }
-                            });
+                            if ui.button("取消").ghost().small().clicked() {
+                                ui.close_dialog(DLG_WASM_CFG);
+                            }
+                            if ui.button("保存并生效").primary().small().clicked() {
+                                let (en, ap) = self.editing_wasm_mode.to_flags();
+                                self.external_modes
+                                    .insert(self.editing_wasm_id.clone(), self.editing_wasm_mode);
+                                let _ = self.cmd_tx.send(BackendCmd::UpdateExternalPlugin {
+                                    plugin_id: self.editing_wasm_id.clone(),
+                                    version: self.editing_wasm_version.clone(),
+                                    enabled: en,
+                                    auto_push: ap,
+                                    credentials_json: self.editing_wasm_creds_json.clone(),
+                                });
+                                ui.close_dialog(DLG_WASM_CFG);
+                            }
                         });
                 });
             });
@@ -3373,25 +3480,22 @@ impl HamLogPostApp {
 
                     ui.row()
                         .w_fill()
-                        .justify_between()
+                        .justify_end()
                         .items_center()
+                        .gap(8)
                         .children(|ui| {
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("测试连通").outline().small().clicked() {
-                                    qcs_action = Some(DialogAction::Test);
-                                }
-                                if ui.button("立即推送").outline().small().clicked() {
-                                    qcs_action = Some(DialogAction::Push);
-                                }
-                            });
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("取消").ghost().small().clicked() {
-                                    qcs_action = Some(DialogAction::Cancel);
-                                }
-                                if ui.button("保存并生效").primary().small().clicked() {
-                                    qcs_action = Some(DialogAction::Save);
-                                }
-                            });
+                            if ui.button("测试连通").outline().small().clicked() {
+                                qcs_action = Some(DialogAction::Test);
+                            }
+                            if ui.button("立即推送").outline().small().clicked() {
+                                qcs_action = Some(DialogAction::Push);
+                            }
+                            if ui.button("取消").ghost().small().clicked() {
+                                qcs_action = Some(DialogAction::Cancel);
+                            }
+                            if ui.button("保存并生效").primary().small().clicked() {
+                                qcs_action = Some(DialogAction::Save);
+                            }
                         });
                 });
             });
@@ -3476,20 +3580,19 @@ impl HamLogPostApp {
 
                     ui.row()
                         .w_fill()
-                        .justify_between()
+                        .justify_end()
                         .items_center()
+                        .gap(8)
                         .children(|ui| {
                             if ui.button("测试连通").outline().small().clicked() {
                                 wh_action = Some(DialogAction::Test);
                             }
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("取消").ghost().small().clicked() {
-                                    wh_action = Some(DialogAction::Cancel);
-                                }
-                                if ui.button("保存并生效").primary().small().clicked() {
-                                    wh_action = Some(DialogAction::Save);
-                                }
-                            });
+                            if ui.button("取消").ghost().small().clicked() {
+                                wh_action = Some(DialogAction::Cancel);
+                            }
+                            if ui.button("保存并生效").primary().small().clicked() {
+                                wh_action = Some(DialogAction::Save);
+                            }
                         });
                 });
             });
@@ -3543,20 +3646,19 @@ impl HamLogPostApp {
                 });
                 ui.row()
                     .w_fill()
-                    .justify_between()
+                    .justify_end()
                     .items_center()
+                    .gap(8)
                     .children(|ui| {
                         if ui.button("测试连通").outline().small().clicked() {
                             qrz_action = Some(DialogAction::Test);
                         }
-                        ui.row().gap(8).children(|ui| {
-                            if ui.button("取消").ghost().small().clicked() {
-                                qrz_action = Some(DialogAction::Cancel);
-                            }
-                            if ui.button("保存并生效").primary().small().clicked() {
-                                qrz_action = Some(DialogAction::Save);
-                            }
-                        });
+                        if ui.button("取消").ghost().small().clicked() {
+                            qrz_action = Some(DialogAction::Cancel);
+                        }
+                        if ui.button("保存并生效").primary().small().clicked() {
+                            qrz_action = Some(DialogAction::Save);
+                        }
                     });
             });
         });
@@ -3634,20 +3736,19 @@ impl HamLogPostApp {
                     });
                     ui.row()
                         .w_fill()
-                        .justify_between()
+                        .justify_end()
                         .items_center()
+                        .gap(8)
                         .children(|ui| {
                             if ui.button("测试连通").outline().small().clicked() {
                                 cl_action = Some(DialogAction::Test);
                             }
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("取消").ghost().small().clicked() {
-                                    cl_action = Some(DialogAction::Cancel);
-                                }
-                                if ui.button("保存并生效").primary().small().clicked() {
-                                    cl_action = Some(DialogAction::Save);
-                                }
-                            });
+                            if ui.button("取消").ghost().small().clicked() {
+                                cl_action = Some(DialogAction::Cancel);
+                            }
+                            if ui.button("保存并生效").primary().small().clicked() {
+                                cl_action = Some(DialogAction::Save);
+                            }
                         });
                 });
             });
@@ -3725,20 +3826,19 @@ impl HamLogPostApp {
                     });
                     ui.row()
                         .w_fill()
-                        .justify_between()
+                        .justify_end()
                         .items_center()
+                        .gap(8)
                         .children(|ui| {
                             if ui.button("测试连通").outline().small().clicked() {
                                 wl_action = Some(DialogAction::Test);
                             }
-                            ui.row().gap(8).children(|ui| {
-                                if ui.button("取消").ghost().small().clicked() {
-                                    wl_action = Some(DialogAction::Cancel);
-                                }
-                                if ui.button("保存并生效").primary().small().clicked() {
-                                    wl_action = Some(DialogAction::Save);
-                                }
-                            });
+                            if ui.button("取消").ghost().small().clicked() {
+                                wl_action = Some(DialogAction::Cancel);
+                            }
+                            if ui.button("保存并生效").primary().small().clicked() {
+                                wl_action = Some(DialogAction::Save);
+                            }
                         });
                 });
             });
@@ -4174,7 +4274,7 @@ impl HamLogPostApp {
                         ui.text(format_args!("目标文件已存在：{}", target.display()))
                             .text_sm();
                     }
-                    ui.row().gap(8).justify_end().children(|ui| {
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
                         if ui.button("取消").ghost().small().clicked() {
                             self.pending_adif_overwrite = None;
                             ui.close_dialog(DLG_CONFIRM_ADIF_OVERWRITE);
@@ -4926,17 +5026,500 @@ fn kpi_card(ui: &mut Ui<'_>, title: &str, value: &str, sub: &str, accent: Color)
     });
 }
 
+impl HamLogPostApp {
+    fn render_close_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
+        let mut action: Option<CloseAction> = None;
+        ui.dialog(DLG_CLOSE_CONFIRM)
+            .title("关闭 HamLogPost")
+            .children(|ui| {
+                ui.column().w_fill().gap(14).children(|ui| {
+                    ui.text("关闭窗口时希望如何处理？").font_medium();
+                    ui.text("后台运行会保留在系统托盘，继续接收 UDP 日志并按设置推送。")
+                        .text_sm()
+                        .muted();
+                    ui.checkbox(&mut self.close_remember, "记住我的选择")
+                        .tooltip("勾选后下次点击关闭窗口直接按本次选择执行，可在左侧栏底部修改");
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").ghost().small().clicked() {
+                            self.close_target_window = None;
+                            ui.close_dialog(DLG_CLOSE_CONFIRM);
+                        }
+                        if ui.button("后台运行").outline().small().clicked() {
+                            action = Some(CloseAction::Background);
+                        }
+                        if ui.button("关闭应用").danger().small().clicked() {
+                            action = Some(CloseAction::Quit);
+                        }
+                    });
+                });
+            });
+        if ui.dialog_dismissed(DLG_CLOSE_CONFIRM) {
+            self.close_target_window = None;
+        }
+        if let Some(choice) = action {
+            if self.close_remember {
+                self.close_choice = choice;
+                persist_close_action(choice);
+            }
+            match choice {
+                CloseAction::Background => {
+                    self.hide_requested = self.close_target_window.take();
+                    wake_ui(&self.waker_slot);
+                    ui.close_dialog(DLG_CLOSE_CONFIRM);
+                }
+                CloseAction::Quit => {
+                    self.close_target_window = None;
+                    self.force_quit = true;
+                    ui.request_close();
+                }
+                CloseAction::Ask => {}
+            }
+        }
+    }
+    /// 版本更新弹窗：显示版本号、更新内容，支持一键下载校验并自动重启
+    fn render_update_dialog(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
+        let Some(info) = &snap.update_info else {
+            return;
+        };
+        let t = ui.theme();
+        let pal = Palette::from_theme(t);
+        let mut close_clicked = false;
+        let mut update_clicked = false;
+        let mut manual_clicked = false;
+        let mut skip_clicked = false;
+        ui.dialog(DLG_UPDATE)
+            .title(format!("发现新版本 {}", info.tag))
+            .children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(format_args!("当前版本 v{}", env!("CARGO_PKG_VERSION")))
+                                .text_sm()
+                                .mono()
+                                .muted();
+                            if let Some(published) = &info.published_at {
+                                ui.text(published.as_str()).text_sm().mono().muted();
+                            }
+                        });
+                    ui.container(Style::default().w_fill().h(1).bg(t.border));
+                    ui.text("更新内容").font_medium();
+                    let notes = if info.notes.trim().is_empty() {
+                        "本次发布未提供详细更新说明，请前往 GitHub Releases 查看。".to_string()
+                    } else {
+                        info.notes.clone()
+                    };
+                    ui.scroll().w_fill().h(240).children(|ui| {
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            for line in parse_release_notes(&notes) {
+                                match line {
+                                    updates::NoteLine::Heading(text) => {
+                                        ui.text(text).font_semibold().text_color(pal.cyan);
+                                    }
+                                    updates::NoteLine::Bullet(text) => {
+                                        ui.text(format_args!("• {text}"))
+                                            .text_sm()
+                                            .line_height(20.0);
+                                    }
+                                    updates::NoteLine::Text(text) => {
+                                        ui.text(text).text_sm().line_height(20.0);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if let Some(err) = &snap.update_error {
+                        ui.text(format_args!("自动更新失败：{err}"))
+                            .text_sm()
+                            .text_color(pal.red);
+                    }
+                    if let Some(pct) = snap.update_progress {
+                        ui.progress(f64::from(pct) / 100.0).w_fill();
+                        ui.text(format_args!("正在下载并安装更新… {pct}%"))
+                            .text_sm()
+                            .text_color(pal.cyan);
+                    }
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("手动下载").ghost().small().clicked() {
+                            manual_clicked = true;
+                        }
+                        if ui
+                            .button("跳过此版本")
+                            .ghost()
+                            .small()
+                            .tooltip("不再提示这个版本，有新版本发布时会再次提示")
+                            .clicked()
+                        {
+                            skip_clicked = true;
+                        }
+                        if ui.button("关闭").outline().small().clicked() {
+                            close_clicked = true;
+                        }
+                        if ui
+                            .button("更新")
+                            .primary()
+                            .small()
+                            .disabled(snap.update_progress.is_some())
+                            .clicked()
+                        {
+                            update_clicked = true;
+                        }
+                    });
+                });
+            });
+        if close_clicked || skip_clicked {
+            if skip_clicked {
+                let _ = self.cmd_tx.send(BackendCmd::SkipUpdateVersion);
+            }
+            ui.close_dialog(DLG_UPDATE);
+        }
+        if manual_clicked && let Err(e) = open_in_browser(&info.html_url) {
+            ui.toast(e).danger();
+        }
+        if update_clicked {
+            let _ = self.cmd_tx.send(BackendCmd::ApplyUpdate);
+        }
+    }
+
+    /// 系统设置：外观字体、关闭行为、版本与更新
+    fn render_settings(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
+        let t = ui.theme();
+        let pal = Palette::from_theme(t);
+        let version = env!("CARGO_PKG_VERSION");
+        let mut open_update = false;
+        let mut load_notes = false;
+        let mut check_update = false;
+
+        ui.column().w_fill().gap(18).children(|ui| {
+            ui.column().gap(4).children(|ui| {
+                ui.heading("系统设置").letter_spacing(0.8);
+                ui.text("外观字体、窗口关闭行为与版本更新")
+                    .text_sm()
+                    .letter_spacing(0.4)
+                    .muted();
+            });
+
+            // 外观与字体
+            ui.card().w_fill().p(18).gap(14).children(|ui| {
+                ui.text("外观与字体").font_medium().letter_spacing(0.5);
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().gap(3).children(|ui| {
+                            ui.text("界面字号").font_medium();
+                            ui.text("默认舒适，可按屏幕与视力情况选择紧凑或大字").text_sm().muted();
+                        });
+                        let prev = self.font_preset;
+                        ui.segmented(&mut self.font_preset).small().children(|g| {
+                            g.item(FontPreset::Standard, "紧凑");
+                            g.item(FontPreset::Comfortable, "舒适");
+                            g.item(FontPreset::ExtraLarge, "大字");
+                        });
+                        if self.font_preset != prev {
+                            let (light, dark) = build_themes(self.font_preset);
+                            ui.set_themes(light, dark);
+                            let _ = self
+                                .cmd_tx
+                                .send(BackendCmd::SetFontPreset(self.font_preset));
+                        }
+                    });
+                ui.container(Style::default().w_fill().h(1).bg(t.border));
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().gap(3).children(|ui| {
+                            ui.text("主题外观").font_medium();
+                            ui.text("浅色适合白天，暗黑适合夜间操作台").text_sm().muted();
+                        });
+                        ui.row().gap(8).children(|ui| {
+                            let light_btn = if !self.dark_mode {
+                                ui.button("浅色").icon(IconName::Sun).primary().small()
+                            } else {
+                                ui.button("浅色").icon(IconName::Sun).outline().small()
+                            };
+                            if light_btn.clicked() && self.dark_mode {
+                                self.dark_mode = false;
+                                ui.set_appearance(Appearance::Light);
+                                let _ = self.cmd_tx.send(BackendCmd::SetDarkMode(false));
+                            }
+                            let dark_btn = if self.dark_mode {
+                                ui.button("暗黑").icon(IconName::Moon).primary().small()
+                            } else {
+                                ui.button("暗黑").icon(IconName::Moon).outline().small()
+                            };
+                            if dark_btn.clicked() && !self.dark_mode {
+                                self.dark_mode = true;
+                                ui.set_appearance(Appearance::Dark);
+                                let _ = self.cmd_tx.send(BackendCmd::SetDarkMode(true));
+                            }
+                        });
+                    });
+            });
+
+            // 窗口关闭行为
+            ui.card().w_fill().p(18).gap(14).children(|ui| {
+                ui.text("窗口与关闭行为")
+                    .font_medium()
+                    .letter_spacing(0.5);
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().gap(3).children(|ui| {
+                            ui.text("关闭主窗口时").font_medium();
+                            ui.text("选择后台运行时，程序会留在系统托盘继续接收日志并推送")
+                                .text_sm()
+                                .muted();
+                        });
+                        if ui
+                            .select(&mut self.close_choice, &CLOSE_ACTION_OPTIONS)
+                            .small()
+                            .w(160)
+                            .changed()
+                        {
+                            persist_close_action(self.close_choice);
+                        }
+                    });
+            });
+
+            // 版本与更新
+            ui.card().w_fill().p(18).gap(14).children(|ui| {
+                ui.text("版本与更新").font_medium().letter_spacing(0.5);
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(3).children(|ui| {
+                            ui.text(format!("当前版本 v{version}"))
+                                .font_medium()
+                                .mono()
+                                .text_color(pal.cyan);
+                            if let Some(info) = &snap.update_info {
+                                ui.text(format_args!(
+                                    "发现新版本 {}，可查看更新内容并一键更新",
+                                    info.tag
+                                ))
+                                .text_sm()
+                                .text_color(pal.green);
+                            } else {
+                                ui.text("可手动检查更新，或前往查看最近一次发布的更新日志")
+                                    .text_sm()
+                                    .muted();
+                            }
+                        });
+                        ui.row().gap(8).items_center().children(|ui| {
+                            if ui.button("检查更新").outline().small().clicked() {
+                                check_update = true;
+                            }
+                            if ui.button("查看最近更新日志").outline().small().clicked() {
+                                load_notes = true;
+                            }
+                            if snap.update_info.is_some()
+                                && ui.button("查看新版本").primary().small().clicked()
+                            {
+                                open_update = true;
+                            }
+                        });
+                    });
+                if let Some(pct) = snap.update_progress {
+                    ui.progress(f64::from(pct) / 100.0).w_fill();
+                    ui.text(format_args!("正在下载并安装更新… {pct}%"))
+                        .text_sm()
+                        .text_color(pal.cyan);
+                }
+                if let Some(err) = &snap.update_error {
+                    ui.text(format_args!("自动更新失败：{err}"))
+                        .text_sm()
+                        .text_color(pal.red);
+                }
+                ui.container(Style::default().w_fill().h(1).bg(t.border));
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().gap(3).children(|ui| {
+                            ui.text("自动检查更新").font_medium();
+                            ui.text("启动 5 秒后静默检查一次，之后每 24 小时检查；发现新版本在标题栏提示")
+                                .text_sm()
+                                .muted();
+                        });
+                        let prev = self.update_enabled;
+                        ui.switch(&mut self.update_enabled, "");
+                        if self.update_enabled != prev {
+                            let _ = self
+                                .cmd_tx
+                                .send(BackendCmd::SetUpdateEnabled(self.update_enabled));
+                        }
+                    });
+            });
+
+            // 仓库与文档链接
+            ui.card().w_fill().p(18).gap(14).children(|ui| {
+                ui.text("仓库与文档").font_medium().letter_spacing(0.5);
+                let links = [
+                    ("代码仓库", "https://github.com/BG7ZAG/ham-logpost"),
+                    ("在线文档", "https://bg7zag.github.io/ham-logpost/"),
+                ];
+                for (idx, (label, url)) in links.iter().enumerate() {
+                    if idx > 0 {
+                        ui.container(Style::default().w_fill().h(1).bg(t.border));
+                    }
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .gap(12)
+                        .children(|ui| {
+                            ui.column().gap(3).children(|ui| {
+                                ui.text(*label).font_medium();
+                                ui.text(*url).text_sm().mono().muted();
+                            });
+                            if ui
+                                .button("打开")
+                                .outline()
+                                .small()
+                                .icon(IconName::ArrowUpRight)
+                                .clicked()
+                                && let Err(e) = open_in_browser(url)
+                            {
+                                ui.toast(e).danger();
+                            }
+                        });
+                }
+            });
+        });
+
+        if check_update {
+            let _ = self.cmd_tx.send(BackendCmd::CheckUpdate { manual: true });
+        }
+        if load_notes {
+            let _ = self.cmd_tx.send(BackendCmd::LoadReleaseNotes);
+            ui.open_dialog(DLG_RELEASE_NOTES);
+        }
+        if open_update {
+            ui.open_dialog(DLG_UPDATE);
+        }
+    }
+
+    /// 最近更新日志弹窗
+    fn render_release_notes_dialog(&mut self, ui: &mut Ui<'_>, snap: &AppSnapshot) {
+        let t = ui.theme();
+        let pal = Palette::from_theme(t);
+        let mut close_clicked = false;
+        let mut manual_clicked = false;
+        ui.dialog(DLG_RELEASE_NOTES)
+            .title("最近更新日志")
+            .children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    if snap.release_notes_loading {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            draw_led(ui, pal.cyan, 8.0, true);
+                            ui.text("正在获取最近更新日志…").text_sm().muted();
+                        });
+                    } else if let Some(err) = &snap.release_notes_error {
+                        ui.text(format_args!("获取失败：{err}"))
+                            .text_sm()
+                            .text_color(pal.red);
+                        ui.text("请检查网络后重试，或点击「手动下载」前往 GitHub Releases 查看。")
+                            .text_sm()
+                            .muted();
+                    } else if let Some(info) = &snap.recent_release {
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format!("版本 {}", info.tag))
+                                    .font_semibold()
+                                    .mono()
+                                    .text_color(pal.cyan);
+                                if let Some(published) = &info.published_at {
+                                    ui.text(published.as_str()).text_sm().mono().muted();
+                                }
+                            });
+                        ui.container(Style::default().w_fill().h(1).bg(t.border));
+                        let notes = if info.notes.trim().is_empty() {
+                            "本次发布未提供详细更新说明，请前往 GitHub Releases 查看。".to_string()
+                        } else {
+                            info.notes.clone()
+                        };
+                        ui.scroll().w_fill().h(260).children(|ui| {
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                for line in parse_release_notes(&notes) {
+                                    match line {
+                                        updates::NoteLine::Heading(text) => {
+                                            ui.text(text).font_semibold().text_color(pal.cyan);
+                                        }
+                                        updates::NoteLine::Bullet(text) => {
+                                            ui.text(format_args!("• {text}"))
+                                                .text_sm()
+                                                .line_height(20.0);
+                                        }
+                                        updates::NoteLine::Text(text) => {
+                                            ui.text(text).text_sm().line_height(20.0);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    } else {
+                        ui.text("暂无可显示的更新日志").text_sm().muted();
+                    }
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("手动下载").ghost().small().clicked() {
+                            manual_clicked = true;
+                        }
+                        if ui.button("关闭").outline().small().clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+        if close_clicked {
+            ui.close_dialog(DLG_RELEASE_NOTES);
+        }
+        if manual_clicked
+            && let Some(info) = &snap.recent_release
+            && let Err(e) = open_in_browser(&info.html_url)
+        {
+            ui.toast(e).danger();
+        }
+    }
+}
+
 impl App for HamLogPostApp {
     fn close_requested(&mut self, window: Window) -> bool {
         if self.force_quit || self.tray.is_none() {
-            true
-        } else {
-            // 有系统托盘时拦截关闭：隐藏到托盘继续在后台监听 UDP 并推送日志
-            self.hide_requested = Some(window);
-            if let Some(w) = self.waker_slot.get() {
-                w.wake();
+            return true;
+        }
+        match self.close_choice {
+            CloseAction::Quit => true,
+            CloseAction::Background => {
+                self.hide_requested = Some(window);
+                if let Some(w) = self.waker_slot.get() {
+                    w.wake();
+                }
+                false
             }
-            false
+            CloseAction::Ask => {
+                self.close_target_window = Some(window);
+                self.close_prompt_pending = true;
+                self.close_remember = false;
+                if let Some(w) = self.waker_slot.get() {
+                    w.wake();
+                }
+                false
+            }
         }
     }
 
@@ -4976,6 +5559,12 @@ impl App for HamLogPostApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let snap = self.shared.lock().map(|g| g.clone()).unwrap_or_default();
+
+        if self.close_prompt_pending {
+            self.close_prompt_pending = false;
+            self.close_remember = false;
+            ui.open_dialog(DLG_CLOSE_CONFIRM);
+        }
 
         // 消费配置恢复事件，立即刷新界面表单状态（免重启）
         if snap.restored_seq != self.last_restored_seq {
@@ -5092,12 +5681,19 @@ impl App for HamLogPostApp {
                         NavPage::Listeners => self.render_listeners(ui, &snap),
                         NavPage::Plugins => self.render_plugins(ui, &snap),
                         NavPage::Backup => self.render_backup(ui, &snap),
+                        NavPage::Settings => self.render_settings(ui, &snap),
                     }
                 });
             });
             });
         });
+        if snap.update_progress.is_some() {
+            ui.request_repaint();
+        }
         self.render_adif_overwrite_dialog(ui);
+        self.render_close_confirm_dialog(ui);
+        self.render_update_dialog(ui, &snap);
+        self.render_release_notes_dialog(ui, &snap);
     }
 }
 
@@ -5170,6 +5766,111 @@ fn refresh_db_snapshot(
     }
     if let Ok(summaries) = storage.load_plugin_sync_summaries() {
         snap.plugin_summaries = summaries;
+    }
+}
+
+fn queue_update_check(
+    http: &reqwest::Client,
+    update_tx: &mpsc::UnboundedSender<UpdateTaskResult>,
+    storage: &Storage,
+    manual: bool,
+) -> bool {
+    if !manual {
+        let enabled = storage
+            .get_setting("update.enabled")
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        if !enabled {
+            return false;
+        }
+        let now = now_ms();
+        if let Some(last) = storage
+            .get_setting("update.last_check_ms")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            && now.saturating_sub(last) < 24 * 3600 * 1000
+        {
+            return false;
+        }
+    }
+    let http = http.clone();
+    let tx = update_tx.clone();
+    tokio::spawn(async move {
+        let result = fetch_latest_update(&http, env!("CARGO_PKG_VERSION")).await;
+        let _ = tx.send(UpdateTaskResult::Check { manual, result });
+    });
+    true
+}
+
+fn apply_update_task_result(
+    result: UpdateTaskResult,
+    storage: &Storage,
+    shared: &Arc<Mutex<AppSnapshot>>,
+    waker_slot: &OnceLock<Waker>,
+) {
+    match result {
+        UpdateTaskResult::Check { manual, result } => match result {
+            Ok(found) => {
+                let now = now_ms();
+                let _ = storage.set_setting("update.last_check_ms", &now.to_string(), now);
+                let skipped = storage.get_setting("update.skipped_tag").ok().flatten();
+                let found =
+                    found.filter(|info| manual || skipped.as_deref() != Some(info.tag.as_str()));
+                let tag = found.as_ref().map(|info| info.tag.clone());
+                if let Ok(mut g) = shared.lock() {
+                    g.update_info = found;
+                    g.update_error = None;
+                    if manual {
+                        if let Some(tag) = tag {
+                            g.push_toast(
+                                format!("发现新版本 {tag}，点击标题栏「有新版本」查看详情"),
+                                false,
+                            );
+                        } else {
+                            g.push_toast("当前已是最新版本", false);
+                        }
+                    }
+                }
+                wake_ui(waker_slot);
+            }
+            Err(e) => {
+                if manual {
+                    if let Ok(mut g) = shared.lock() {
+                        g.push_toast(format!("检查更新失败：{e}"), true);
+                    }
+                    wake_ui(waker_slot);
+                } else {
+                    tracing::warn!(%e, "Update check failed");
+                }
+            }
+        },
+        UpdateTaskResult::Notes { result } => {
+            match result {
+                Ok(Some(info)) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.recent_release = Some(info);
+                        g.release_notes_loading = false;
+                        g.release_notes_error = None;
+                    }
+                }
+                Ok(None) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.release_notes_loading = false;
+                        g.release_notes_error = Some("暂未获取到最近发布记录".into());
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.release_notes_loading = false;
+                        g.release_notes_error = Some(e);
+                    }
+                }
+            }
+            wake_ui(waker_slot);
+        }
     }
 }
 
@@ -5298,10 +5999,30 @@ fn spawn_backend(
             let mut clock_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(2));
             let mut purge_tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            let mut update_tick = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+            update_tick.tick().await; // 跳过首次立即触发
+            let startup_check_at =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut startup_check_pending = true;
+            let http_client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .expect("update http client");
+            let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateTaskResult>();
             let mut sync_jobs = SyncJobs::default();
 
             loop {
                 tokio::select! {
+                    _ = tokio::time::sleep_until(startup_check_at), if startup_check_pending => {
+                        startup_check_pending = false;
+                        let _ = queue_update_check(&http_client, &update_tx, &storage, false);
+                    }
+                    _ = update_tick.tick() => {
+                        let _ = queue_update_check(&http_client, &update_tx, &storage, false);
+                    }
+                    Some(result) = update_rx.recv() => {
+                        apply_update_task_result(result, &storage, &shared, &waker_slot);
+                    }
                     // 每秒同步一次监听状态并唤醒 UTC 实时时钟跳秒
                     _ = clock_tick.tick() => {
                         let snaps: Vec<ListenerStatusSnapshot> = active_listeners
@@ -5436,6 +6157,9 @@ fn spawn_backend(
                             &mut warehouse_page,
                             &mut active_listeners,
                             &evt_tx,
+                            &http_client,
+                            &waker_slot,
+                            &update_tx,
                             storage_degraded,
                             &known_secret_accounts,
                         )
@@ -5481,6 +6205,9 @@ async fn handle_cmd(
     warehouse_page: &mut usize,
     active_listeners: &mut [ActiveListenerEntry],
     evt_tx: &mpsc::Sender<ReceivedEvent>,
+    http_client: &reqwest::Client,
+    waker_slot: &Arc<OnceLock<Waker>>,
+    update_tx: &mpsc::UnboundedSender<UpdateTaskResult>,
     storage_degraded: bool,
     known_secret_accounts: &[String],
 ) -> (String, bool, bool) {
@@ -5809,6 +6536,113 @@ async fn handle_cmd(
         BackendCmd::QueryWarehouse { filter, page } => {
             *warehouse_filter = filter;
             *warehouse_page = page;
+            (String::new(), false, false)
+        }
+        BackendCmd::CheckUpdate { manual } => {
+            let queued = queue_update_check(http_client, update_tx, storage, manual);
+            if manual {
+                (
+                    if queued {
+                        "正在检查更新…".into()
+                    } else {
+                        "请稍候再试".into()
+                    },
+                    false,
+                    false,
+                )
+            } else {
+                (String::new(), false, false)
+            }
+        }
+        BackendCmd::SkipUpdateVersion => {
+            let tag = shared
+                .lock()
+                .ok()
+                .and_then(|g| g.update_info.as_ref().map(|info| info.tag.clone()));
+            if let Some(tag) = tag {
+                let _ = storage.set_setting("update.skipped_tag", &tag, now_ms());
+                if let Ok(mut g) = shared.lock() {
+                    g.update_info = None;
+                }
+                (
+                    format!("已跳过 {tag}，有新版本发布时会再次提示"),
+                    false,
+                    false,
+                )
+            } else {
+                ("当前没有可跳过的新版本".into(), true, false)
+            }
+        }
+        BackendCmd::ApplyUpdate => {
+            let info = shared.lock().ok().and_then(|g| g.update_info.clone());
+            let Some(info) = info else {
+                return ("当前没有可安装的新版本".into(), true, false);
+            };
+            if let Ok(mut g) = shared.lock() {
+                g.update_progress = Some(0);
+                g.update_error = None;
+            }
+            wake_ui(waker_slot);
+            // 下载与安装放到后台任务，避免阻塞 UDP 接收、推送和状态刷新
+            let http = http_client.clone();
+            let shared_task = shared.clone();
+            let waker = waker_slot.clone();
+            tokio::spawn(async move {
+                let result = download_and_apply_update(&http, &info, |pct| {
+                    if let Ok(mut g) = shared_task.lock() {
+                        g.update_progress = Some(pct);
+                    }
+                    wake_ui(&waker);
+                })
+                .await;
+                match result {
+                    Ok(()) => {
+                        // 临时更新器已启动，立即退出以释放可执行文件锁
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = shared_task.lock() {
+                            g.update_progress = None;
+                            g.update_error = Some(e);
+                        }
+                        wake_ui(&waker);
+                    }
+                }
+            });
+            (String::new(), false, false)
+        }
+        BackendCmd::SetUpdateEnabled(enabled) => {
+            let _ = storage.set_setting(
+                "update.enabled",
+                if enabled { "true" } else { "false" },
+                now_ms(),
+            );
+            if !enabled && let Ok(mut g) = shared.lock() {
+                g.update_info = None;
+            }
+            (
+                if enabled {
+                    "已开启自动检查更新".into()
+                } else {
+                    "已关闭自动检查更新".into()
+                },
+                false,
+                false,
+            )
+        }
+        BackendCmd::LoadReleaseNotes => {
+            if let Ok(mut g) = shared.lock() {
+                g.recent_release = None;
+                g.release_notes_loading = true;
+                g.release_notes_error = None;
+            }
+            wake_ui(waker_slot);
+            let http = http_client.clone();
+            let tx = update_tx.clone();
+            tokio::spawn(async move {
+                let result = fetch_latest_update(&http, "0.0.0").await;
+                let _ = tx.send(UpdateTaskResult::Notes { result });
+            });
             (String::new(), false, false)
         }
         BackendCmd::LoadQsoDetail(qso_id) => match storage.load_qso_detail(qso_id) {
@@ -6830,6 +7664,7 @@ fn now_ms() -> i64 {
 }
 
 fn main() -> Result<(), cpui::Error> {
+    run_updater_if_requested();
     let logo = Bitmap::from_png(LOGO_PNG_BYTES).ok();
 
     let (saved_preset, saved_dark) = Storage::open("hamlogpost.db")
