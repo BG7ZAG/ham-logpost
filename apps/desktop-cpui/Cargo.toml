@@ -8,18 +8,23 @@ rust-version.workspace = true
 
 [dependencies]
 cpui.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ham-core.workspace = true
 ham-ingest.workspace = true
 ham-plugin-api.workspace = true
 ham-plugin-host.workspace = true
 ham-storage.workspace = true
 ham-sync-engine.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4"
 tempfile = "3"
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tray-icon.workspace = true
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 async-trait.workspace = true
