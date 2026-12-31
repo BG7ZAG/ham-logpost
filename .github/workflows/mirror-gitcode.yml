@@ -1,0 +1,46 @@
+name: Mirror Release to GitCode (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to mirror (e.g. v0.1.0-beta.5)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Mirror GitHub Release to GitCode
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir release-assets \
+            --pattern 'hamlogpost-*' --pattern 'SHA256SUMS.txt'
+          gh release view "$TAG" --repo "${{ github.repository }}" --json body -q .body > release-body.md
+
+      - name: Mirror release assets to GitCode
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          COMMIT=$(gh api "repos/${{ github.repository }}/commits/$TAG" --jq .sha)
+          python3 scripts/mirror_gitcode_release.py \
+            --repo BG7ZAG/ham-logpost \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --notes-file release-body.md \
+            --assets release-assets/*

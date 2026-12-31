@@ -21,7 +21,7 @@ HamLogPost（日志驿站）是一款面向业余无线电（HAM）爱好者的�
 
 ## 下载与校验
 
-从 [GitHub Releases](https://github.com/BG7ZAG/ham-logpost/releases) 下载对应平台的便携包：
+从 [GitHub Releases](https://github.com/BG7ZAG/ham-logpost/releases) 下载对应平台的便携包。国内用户可通过 [GitCode 镜像仓库](https://gitcode.com/BG7ZAG/ham-logpost) 浏览源码；该镜像仅同步源码，不提供自动构建的发布包，安装包请从 GitHub Releases 下载：
 
 | 平台 | 文件名 |
 | :--- | :--- |

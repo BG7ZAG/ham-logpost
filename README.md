@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://bg7zag.github.io/ham-logpost/">在线文档</a> ·
+  <a href="https://gitcode.com/BG7ZAG/ham-logpost">国内镜像（GitCode，仅源码）</a> ·
   <a href="https://github.com/BG7ZAG/ham-logpost/releases">下载 Beta</a> ·
   <a href="RELEASE_NOTES.md">v0.1.0-beta.5 发布说明</a> ·
   <a href="https://github.com/BG7ZAG/ham-logpost/issues">问题反馈</a>
@@ -78,7 +79,7 @@
 
 ## 下载与运行
 
-从 [GitHub Releases](https://github.com/BG7ZAG/ham-logpost/releases) 下载与当前版本对应的便携包：
+从 [GitHub Releases](https://github.com/BG7ZAG/ham-logpost/releases) 下载与当前版本对应的便携包。国内用户可通过 [GitCode 镜像仓库](https://gitcode.com/BG7ZAG/ham-logpost) 浏览源码（该镜像仅同步源码，不提供自动构建的发布包，下载安装包请以 GitHub Releases 为准）：
 
 | 平台 | 文件 |
 | :--- | :--- |

@@ -17,6 +17,9 @@ hero:
     - theme: alt
       text: GitHub
       link: https://github.com/BG7ZAG/ham-logpost
+    - theme: alt
+      text: 国内镜像（GitCode，源码）
+      link: https://gitcode.com/BG7ZAG/ham-logpost
 features:
   - title: 多源 UDP 接入
     details: 支持 N1MM Logger+ XML、JTDX / WSJT-X 二进制报文和通用 ADIF UDP，默认仅绑定本机回环。
@@ -50,3 +53,4 @@ features:
 - [数据库结构与迁移](/reference/database)
 - [插件 API 与沙箱](/reference/plugin-api)
 - [仓库 README](https://github.com/BG7ZAG/ham-logpost/blob/develop/README.md)
+- [国内镜像仓库（GitCode，仅源码）](https://gitcode.com/BG7ZAG/ham-logpost)
