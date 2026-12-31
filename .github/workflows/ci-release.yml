@@ -280,3 +280,38 @@ jobs:
             release-assets/hamlogpost-*.rpm
             release-assets/hamlogpost-*.AppImage
             release-assets/SHA256SUMS.txt
+
+  mirror-gitcode:
+    name: Mirror Release to GitCode
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum hamlogpost-* > SHA256SUMS.txt
+
+      - name: Mirror release assets to GitCode
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 scripts/mirror_gitcode_release.py \
+            --repo BG7ZAG/ham-logpost \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --notes-file RELEASE_NOTES.md \
+            --assets release-assets/*
