@@ -18,7 +18,7 @@ hero:
       text: GitHub
       link: https://github.com/BG7ZAG/ham-logpost
     - theme: alt
-      text: 国内镜像（GitCode，源码）
+      text: 国内镜像（GitCode）
       link: https://gitcode.com/BG7ZAG/ham-logpost
 features:
   - title: 多源 UDP 接入
@@ -53,4 +53,4 @@ features:
 - [数据库结构与迁移](/reference/database)
 - [插件 API 与沙箱](/reference/plugin-api)
 - [仓库 README](https://github.com/BG7ZAG/ham-logpost/blob/develop/README.md)
-- [国内镜像仓库（GitCode，仅源码）](https://gitcode.com/BG7ZAG/ham-logpost)
+- [国内镜像仓库（GitCode）](https://gitcode.com/BG7ZAG/ham-logpost)

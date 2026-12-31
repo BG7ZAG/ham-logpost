@@ -36,7 +36,7 @@ description: Beta 版本的使用边界、测试检查清单、问题反馈方�
 
 ## 反馈问题
 
-请通过 [GitHub Issues](https://github.com/BG7ZAG/ham-logpost/issues) 提交问题（国内用户也可访问 [GitCode 镜像仓库](https://gitcode.com/BG7ZAG/ham-logpost) 浏览源码（仅同步源码，不含自动构建的发布包）），并尽量附上：
+请通过 [GitHub Issues](https://github.com/BG7ZAG/ham-logpost/issues) 提交问题（国内镜像：[GitCode](https://gitcode.com/BG7ZAG/ham-logpost)），并尽量附上：
 
 - **程序版本**：`v0.1.0-beta.5` 及下载文件名
 - **操作系统**：Windows / Linux / macOS 及版本、架构
